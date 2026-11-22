@@ -2570,8 +2570,14 @@
                 // top window owns the real history. Pop here; popstate above
                 // re-renders the iframe at the previous path. Never below the
                 // entry the shell started at, or the app walks the user off
-                // the site.
-                if (navigating || shellHistoryDepth <= 0) break;
+                // the site: there, say so, and the page goes where it would
+                // instead - a page closing on nothing to go back to otherwise
+                // leaves the user on an empty screen.
+                if (navigating) break;
+                if (shellHistoryDepth <= 0) {
+                    postToIframe({ type: 'navigate-back-refused' });
+                    break;
+                }
                 guardLeave(function() {
                     shellHistoryDepth--;
                     window.history.back();

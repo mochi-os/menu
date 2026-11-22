@@ -1097,6 +1097,9 @@ describe('shell navigate-back: never past the entry the shell started at', () =>
     await shell.settle()
 
     expect(back).not.toHaveBeenCalled()
+    // THE POINT: the page is told, so it can go where it would instead; a
+    // page closing on a silent refusal left the user on an empty screen.
+    expect(shell.posted).toContainEqual({ type: 'navigate-back-refused' })
     back.mockRestore()
   })
 
@@ -1110,6 +1113,8 @@ describe('shell navigate-back: never past the entry the shell started at', () =>
     shell.send({ type: 'navigate-back' })
     await shell.settle()
     expect(back).toHaveBeenCalledTimes(1)
+    // A back the shell makes is no refusal.
+    expect(shell.posted).not.toContainEqual({ type: 'navigate-back-refused' })
 
     // A loop must not walk the user off the site.
     for (let i = 0; i < 5; i++) shell.send({ type: 'navigate-back' })
