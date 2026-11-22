@@ -168,13 +168,43 @@ def action_permissions_grant(a):
     mochi.permission.grant(app_id, permission)
     return {"data": {"status": "granted"}}
 
+# A url: object shaped as a host name: letters, digits, hyphens and
+# underscores in dot-separated labels. Core grants only some of these from the
+# dialog (mochi.permission.level), and names the rest - a public suffix, a
+# single label - as hosts it will not grant there.
+HOST_PATTERN = "^([0-9A-Za-z_-]{1,63}[.])*[0-9A-Za-z_-]{1,63}[.]?$"
+
+def permission_real(permission):
+    """Whether a permission names something core gates: a code in its catalog,
+    url: the wildcard or a host, account: the wildcard or an account id
+    (mochi.uid(), or the integer of an account made before those). Core
+    templates whatever follows url: or account: into the name and answers an
+    unknown code's label key, so anything else would put the app's own text in
+    the consent dialog."""
+    if permission.startswith("url:"):
+        host = permission[4:]
+        # standard covers what HOST_PATTERN cannot: an IPv6 literal.
+        return host == "*" or mochi.permission.level(permission) == "standard" or mochi.text.valid(host, HOST_PATTERN)
+    if permission.startswith("account:"):
+        account = permission[8:]
+        return account == "*" or mochi.text.valid(account, "id") or mochi.text.valid(account, "natural")
+    for entry in mochi.permission.catalog():
+        if entry["permission"] == permission:
+            return True
+    return False
+
 def action_permissions_name(a):
     """Resolve a permission code to its translated, human-readable name and its
     level. The consent dialog uses the server-resolved restricted flag, never
-    the requesting app's self-asserted one."""
+    the requesting app's self-asserted one, and opens only once this has named
+    the permission."""
     permission = a.input("permission", "").strip()
     if not permission:
         return a.error.label(400, "errors.permission_is_required")
+    if len(permission) > PERMISSION_MAXIMUM:
+        return a.error.label(400, "errors.invalid_id")
+    if not permission_real(permission):
+        return a.error.label(404, "errors.not_found")
 
     return {"data": {
         "name": mochi.permission.name(permission),

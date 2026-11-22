@@ -5,7 +5,7 @@
 import { i18n } from '@lingui/core'
 import { I18nProvider } from '@lingui/react'
 import { useAuthStore } from '@mochi/web'
-import { render, screen, waitFor, act } from '@testing-library/react'
+import { render, screen, waitFor, act, fireEvent } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { usePermissionRequest } from './use-permission-request'
@@ -37,13 +37,22 @@ const APPS: Record<string, string> = {
   '12254aHfG39Lqrizh': 'Repositories',
 }
 
+// A code the server does not know is refused, as menu.star refuses one that
+// names nothing real.
 function nameResponse(opts: { body?: string } | undefined) {
   const code = new URLSearchParams(opts?.body ?? '').get('permission') ?? ''
   const entry = NAMES[code]
+  if (!entry) {
+    return {
+      ok: false,
+      status: 404,
+      text: async () => JSON.stringify({ error: 'Not found' }),
+    }
+  }
   return {
     ok: true,
     json: async () => ({
-      data: { name: entry?.name ?? code, restricted: !!entry?.restricted },
+      data: { name: entry.name, restricted: !!entry.restricted },
     }),
   }
 }
@@ -165,6 +174,66 @@ function grantCall() {
   return mockFetch.mock.calls.find(
     ([url]) => typeof url === 'string' && url.endsWith('/permissions/grant')
   )
+}
+
+// The dialog shows nothing until the server has named the permission, so a
+// request that was refused and one still being looked up look the same on
+// screen. Whether the lookup was made tells them apart.
+function nameCall() {
+  return mockFetch.mock.calls.find(
+    ([url]) => typeof url === 'string' && url.endsWith('/permissions/name')
+  )
+}
+
+// Holds the permission name lookup until the test answers it; everything else
+// is routed as usual.
+function holdNameLookup() {
+  let settle: ((response: unknown) => void) | undefined
+  const route = defaultRouter()
+  mockFetch.mockImplementation((url: string, opts?: { body?: string }) => {
+    if (typeof url === 'string' && url.endsWith('/permissions/name')) {
+      return new Promise((resolve) => {
+        settle = resolve
+      })
+    }
+    return route(url, opts)
+  })
+  async function answer(response: unknown) {
+    await waitFor(() => expect(settle).toBeDefined())
+    await act(async () => {
+      settle!(response)
+    })
+  }
+  return {
+    named: (name: string, restricted = false) =>
+      answer({ ok: true, json: async () => ({ data: { name, restricted } }) }),
+    // What menu.star answers a permission that names nothing real.
+    refused: () =>
+      answer({
+        ok: false,
+        status: 404,
+        text: async () => JSON.stringify({ error: 'Not found' }),
+      }),
+  }
+}
+
+// Lets the lookups that did resolve render whatever they would.
+async function settled() {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  })
+}
+
+// Allow answers only once the dialog has been up for a second, on the real
+// clock: the arming is a timer, which the Date.now offset does not move.
+async function armedAllow() {
+  await waitFor(
+    () => {
+      expect(screen.getByRole('button', { name: 'Allow' })).toBeEnabled()
+    },
+    { timeout: 3000 }
+  )
+  return screen.getByRole('button', { name: 'Allow' })
 }
 
 describe('usePermissionRequest', () => {
@@ -300,11 +369,7 @@ describe('usePermissionRequest', () => {
       restricted: false,
     })
 
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Allow' })).toBeInTheDocument()
-    })
-
-    await user.click(screen.getByRole('button', { name: 'Allow' }))
+    await user.click(await armedAllow())
 
     // Verify the grant API was called
     await waitFor(() => {
@@ -348,11 +413,7 @@ describe('usePermissionRequest', () => {
       restricted: false,
     })
 
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Allow' })).toBeInTheDocument()
-    })
-
-    await user.click(screen.getByRole('button', { name: 'Allow' }))
+    await user.click(await armedAllow())
 
     await waitFor(() => {
       expect(mockSource.postMessage).toHaveBeenCalledWith(
@@ -452,7 +513,7 @@ describe('usePermissionRequest', () => {
     expect(screen.getByText(/Feeds/)).toBeInTheDocument()
     expect(screen.queryByText(/Wikis/)).not.toBeInTheDocument()
 
-    await user.click(screen.getByRole('button', { name: 'Allow' }))
+    await user.click(await armedAllow())
     await waitFor(() => {
       expect(grantCall()).toBeTruthy()
     })
@@ -486,6 +547,7 @@ describe('usePermissionRequest', () => {
 
     // The source is not #app-frame, so no dialog appears.
     expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
+    expect(nameCall()).toBeUndefined()
   })
 
   it('does not show a dialog when the shell app id is unavailable', () => {
@@ -506,6 +568,7 @@ describe('usePermissionRequest', () => {
       )
     })
     expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
+    expect(nameCall()).toBeUndefined()
   })
 })
 
@@ -567,10 +630,7 @@ describe('usePermissionRequest — shell-driven consent', () => {
 
     dispatchShellRequest('mic-2', 'microphone')
 
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Allow' })).toBeInTheDocument()
-    })
-    await user.click(screen.getByRole('button', { name: 'Allow' }))
+    await user.click(await armedAllow())
 
     await waitFor(() => {
       expect(grantCall()).toBeTruthy()
@@ -668,6 +728,7 @@ describe('usePermissionRequest rejects a malformed request', () => {
       await waitFor(() => {
         expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
       })
+      expect(nameCall()).toBeUndefined()
 
       // The real damage was never the missing dialog — it was everything ELSE
       // disappearing with it. Unfixed, the object cases threw during render and
@@ -772,7 +833,8 @@ describe('usePermissionRequest survives a dialog that fails to render', () => {
     // the name. It is here so that dropping that reset — leaving one request's
     // permission named in the dialog that grants the next — fails loudly.
     // The second request has to be one the dialog will admit, so it comes after
-    // the first is answered and the inter-dialog gap has passed.
+    // the first is answered and the inter-dialog gap has passed, from an app
+    // the refusal did not cool down.
     breakName = false
     const user = userEvent.setup()
     render(<TestComponent />)
@@ -792,7 +854,7 @@ describe('usePermissionRequest survives a dialog that fails to render', () => {
 
     sendPermissionRequest({
       id: 2,
-      app: 'feeds',
+      app: 'wikis',
       permission: 'groups/write',
       restricted: false,
     })
@@ -910,7 +972,7 @@ describe('usePermissionRequest refuses a request it should not show', () => {
     expect(grantCall()).toBeUndefined()
   })
 
-  it('lets the same pair through once the cooldown expires', async () => {
+  it('lets the app ask again once the cooldown expires', async () => {
     const user = userEvent.setup()
     render(<TestComponent />)
 
@@ -937,7 +999,79 @@ describe('usePermissionRequest refuses a request it should not show', () => {
     })
   })
 
-  it('confines the cooldown to the pair that was denied', async () => {
+  // A url: code has as many spellings as the app cares to invent, so a
+  // cooldown held per permission let a refused app ask again at once.
+  it.each([
+    ['another permission', 'groups/write'],
+    ['another spelling of the same host', 'url:API.github.com'],
+    ['another host', 'url:a1.github.com'],
+  ])(
+    'refuses the denied app %s during the cooldown',
+    async (_name, permission) => {
+      const user = userEvent.setup()
+      render(<TestComponent />)
+
+      sendPermissionRequest({
+        id: 1,
+        app: 'feeds',
+        permission: 'url:api.github.com',
+        restricted: false,
+      })
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Deny' })).toBeInTheDocument()
+      })
+      await user.click(screen.getByRole('button', { name: 'Deny' }))
+      advance(1000)
+
+      const { postMessage } = sendPermissionRequest({
+        id: 2,
+        app: 'feeds',
+        permission,
+        restricted: false,
+      })
+      expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
+      expect(postMessage).toHaveBeenCalledWith(
+        { type: 'permission-result', id: 2, result: 'denied' },
+        '*'
+      )
+    }
+  )
+
+  it('starts the cooldown on a Close of a restricted request', async () => {
+    const user = userEvent.setup()
+    render(<TestComponent />)
+
+    sendPermissionRequest({
+      id: 1,
+      app: 'feeds',
+      permission: 'users/read',
+      restricted: true,
+    })
+    await waitFor(() => {
+      expect(screen.getByText(/must be enabled/)).toBeInTheDocument()
+    })
+    const footerClose = screen
+      .getAllByRole('button', { name: 'Close' })
+      .find((button) => button.getAttribute('data-slot') === 'button')!
+    await user.click(footerClose)
+    advance(1000)
+
+    // A restricted code opens the Close-only dialog, so without this an app
+    // could hold the shell behind one such modal after another.
+    const { postMessage } = sendPermissionRequest({
+      id: 2,
+      app: 'feeds',
+      permission: 'accounts/read',
+      restricted: false,
+    })
+    expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
+    expect(postMessage).toHaveBeenCalledWith(
+      { type: 'permission-result', id: 2, result: 'denied' },
+      '*'
+    )
+  })
+
+  it('confines the cooldown to the app that was denied', async () => {
     const user = userEvent.setup()
     render(<TestComponent />)
 
@@ -953,15 +1087,117 @@ describe('usePermissionRequest refuses a request it should not show', () => {
     await user.click(screen.getByRole('button', { name: 'Deny' }))
     advance(1000)
 
-    // A different permission from the same app is a different question.
+    // Another app is asking its own question.
+    sendPermissionRequest({
+      id: 2,
+      app: 'wikis',
+      permission: 'groups/write',
+      restricted: false,
+    })
+    await waitFor(() => {
+      expect(screen.getByText('Change groups')).toBeInTheDocument()
+    })
+  })
+
+  it('doubles the cooldown on each further refusal', async () => {
+    const user = userEvent.setup()
+    render(<TestComponent />)
+
+    async function deny(id: number) {
+      sendPermissionRequest({
+        id,
+        app: 'feeds',
+        permission: 'accounts/read',
+        restricted: false,
+      })
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Deny' })).toBeInTheDocument()
+      })
+      await user.click(screen.getByRole('button', { name: 'Deny' }))
+    }
+
+    await deny(1)
+    advance(61_000)
+    await deny(2)
+
+    // A minute after the second refusal is inside the two it now holds.
+    advance(61_000)
+    const { postMessage } = sendPermissionRequest({
+      id: 3,
+      app: 'feeds',
+      permission: 'accounts/read',
+      restricted: false,
+    })
+    expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
+    expect(postMessage).toHaveBeenCalledWith(
+      { type: 'permission-result', id: 3, result: 'denied' },
+      '*'
+    )
+
+    advance(60_000)
+    sendPermissionRequest({
+      id: 4,
+      app: 'feeds',
+      permission: 'accounts/read',
+      restricted: false,
+    })
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Allow' })).toBeInTheDocument()
+    })
+  })
+
+  it('starts the cooldown over once the app is granted something', async () => {
+    const user = userEvent.setup()
+    render(<TestComponent />)
+
+    sendPermissionRequest({
+      id: 1,
+      app: 'feeds',
+      permission: 'accounts/read',
+      restricted: false,
+    })
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Deny' })).toBeInTheDocument()
+    })
+    await user.click(screen.getByRole('button', { name: 'Deny' }))
+    advance(61_000)
+
     sendPermissionRequest({
       id: 2,
       app: 'feeds',
       permission: 'groups/write',
       restricted: false,
     })
+    await user.click(await armedAllow())
     await waitFor(() => {
-      expect(screen.getByText('Change groups')).toBeInTheDocument()
+      expect(grantCall()).toBeTruthy()
+    })
+    await waitFor(() => {
+      expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
+    })
+    advance(1000)
+
+    sendPermissionRequest({
+      id: 3,
+      app: 'feeds',
+      permission: 'accounts/read',
+      restricted: false,
+    })
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Deny' })).toBeInTheDocument()
+    })
+    await user.click(screen.getByRole('button', { name: 'Deny' }))
+
+    // One refusal since the grant holds the first minute, not two.
+    advance(61_000)
+    sendPermissionRequest({
+      id: 4,
+      app: 'feeds',
+      permission: 'accounts/read',
+      restricted: false,
+    })
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Allow' })).toBeInTheDocument()
     })
   })
 
@@ -978,12 +1214,9 @@ describe('usePermissionRequest refuses a request it should not show', () => {
       permission: 'accounts/read',
       restricted: false,
     })
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Allow' })).toBeInTheDocument()
-    })
     // The user said yes; the request died on the way to the server. That is our
     // failure, not their answer, so it must not spend the cooldown.
-    await user.click(screen.getByRole('button', { name: 'Allow' }))
+    await user.click(await armedAllow())
     await waitFor(() => {
       expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
     })
@@ -1127,5 +1360,338 @@ describe('usePermissionRequest dismisses on a cross-app navigation', () => {
     render(<TestComponent />)
     navigated('wikis')
     expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
+  })
+})
+
+// The app chooses the moment the dialog opens, centred where Allow will be, so
+// a click it has the user making - a game, a "tap to continue" - must not land
+// on Allow. Deny and Close answer at once.
+describe('usePermissionRequest arms Allow only once the dialog is up', () => {
+  it('holds Allow disabled at first while Deny answers', async () => {
+    render(<TestComponent />)
+
+    sendPermissionRequest({
+      id: 1,
+      app: 'feeds',
+      permission: 'accounts/read',
+      restricted: false,
+    })
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Allow' })).toBeInTheDocument()
+    })
+    expect(screen.getByRole('button', { name: 'Allow' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Deny' })).toBeEnabled()
+
+    await armedAllow()
+  })
+
+  it('grants nothing on a click that lands before Allow is armed', async () => {
+    const user = userEvent.setup()
+    render(<TestComponent />)
+
+    const { postMessage } = sendPermissionRequest({
+      id: 1,
+      app: 'feeds',
+      permission: 'accounts/read',
+      restricted: false,
+    })
+    const allow = await screen.findByRole('button', { name: 'Allow' })
+    // The click the app timed to follow the dialog's opening.
+    fireEvent.pointerDown(allow)
+    fireEvent.click(allow, { detail: 1 })
+    await user.click(allow)
+
+    expect(grantCall()).toBeUndefined()
+    expect(postMessage).not.toHaveBeenCalledWith(
+      { type: 'permission-result', id: 1, result: 'granted' },
+      '*'
+    )
+    expect(screen.getByText('Permission request')).toBeInTheDocument()
+
+    // Nor does the press made while it was disarmed count once it is armed.
+    await armedAllow()
+    fireEvent.click(allow, { detail: 1 })
+    expect(grantCall()).toBeUndefined()
+  })
+
+  it('ignores a pointer click whose press did not begin on Allow', async () => {
+    const user = userEvent.setup()
+    render(<TestComponent />)
+
+    sendPermissionRequest({
+      id: 1,
+      app: 'feeds',
+      permission: 'accounts/read',
+      restricted: false,
+    })
+    const allow = await armedAllow()
+
+    // Pressed elsewhere - before the dialog opened - and released on Allow.
+    fireEvent.click(allow, { detail: 1 })
+    expect(grantCall()).toBeUndefined()
+
+    // A press that begins on Allow is the user's own.
+    await user.click(allow)
+    await waitFor(() => {
+      expect(grantCall()).toBeTruthy()
+    })
+  })
+
+  it('answers a key press on Allow once it is armed', async () => {
+    const user = userEvent.setup()
+    render(<TestComponent />)
+
+    const { postMessage } = sendPermissionRequest({
+      id: 1,
+      app: 'feeds',
+      permission: 'accounts/read',
+      restricted: false,
+    })
+    const allow = await armedAllow()
+    allow.focus()
+    await user.keyboard('{Enter}')
+
+    await waitFor(() => {
+      expect(postMessage).toHaveBeenCalledWith(
+        { type: 'permission-result', id: 1, result: 'granted' },
+        '*'
+      )
+    })
+  })
+
+  it('disarms Allow again for the next dialog', async () => {
+    const user = userEvent.setup()
+    render(<TestComponent />)
+
+    sendPermissionRequest({
+      id: 1,
+      app: 'feeds',
+      permission: 'accounts/read',
+      restricted: false,
+    })
+    await user.click(await armedAllow())
+    await waitFor(() => {
+      expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
+    })
+
+    advance(1000)
+    sendPermissionRequest({
+      id: 2,
+      app: 'feeds',
+      permission: 'groups/write',
+      restricted: false,
+    })
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Allow' })).toBeInTheDocument()
+    })
+    expect(screen.getByRole('button', { name: 'Allow' })).toBeDisabled()
+  })
+})
+
+// The permission is whatever text the app sends, and core templates whatever
+// follows url: into its name, so the dialog shows only what the server named
+// and asks nothing about a permission the server will not name.
+describe('usePermissionRequest shows only a permission the server has named', () => {
+  const PHISHING = 'url:Your session has expired, sign in at evil.example'
+
+  it("shows none of the app's own text while the name is in flight", async () => {
+    render(<TestComponent />)
+    const lookup = holdNameLookup()
+
+    sendPermissionRequest({
+      id: 1,
+      app: 'feeds',
+      permission: PHISHING,
+      restricted: false,
+    })
+    await waitFor(() => expect(nameCall()).toBeDefined())
+    await settled()
+
+    expect(screen.queryByText(/session has expired/)).not.toBeInTheDocument()
+    expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
+
+    await lookup.named('Read connected accounts')
+    await waitFor(() => {
+      expect(screen.getByText('Read connected accounts')).toBeInTheDocument()
+    })
+    expect(screen.queryByText(/session has expired/)).not.toBeInTheDocument()
+  })
+
+  it('answers a permission the server will not name denied, and shows nothing', async () => {
+    render(<TestComponent />)
+    const lookup = holdNameLookup()
+
+    const { postMessage } = sendPermissionRequest({
+      id: 1,
+      app: 'feeds',
+      permission: PHISHING,
+      restricted: false,
+    })
+    await lookup.refused()
+
+    await waitFor(() => {
+      expect(postMessage).toHaveBeenCalledWith(
+        { type: 'permission-result', id: 1, result: 'denied' },
+        '*'
+      )
+    })
+    await settled()
+    expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
+    expect(screen.queryByText(/session has expired/)).not.toBeInTheDocument()
+    expect(grantCall()).toBeUndefined()
+  })
+
+  it('answers a shell-driven request denied when the server will not name it', async () => {
+    ;(
+      window as unknown as { __mochi_shell?: { appId?: string } }
+    ).__mochi_shell = { appId: 'chat' }
+    const results: string[] = []
+    const sink = (event: Event) =>
+      results.push((event as CustomEvent).detail.result)
+    window.addEventListener('mochi-shell-permission-result', sink)
+    render(<TestComponent />)
+    const lookup = holdNameLookup()
+
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('mochi-shell-permission-request', {
+          detail: { id: 'mic-1', permission: 'microphone' },
+        })
+      )
+    })
+    await lookup.refused()
+
+    await waitFor(() => expect(results).toEqual(['denied']))
+    expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
+    window.removeEventListener('mochi-shell-permission-result', sink)
+  })
+
+  it('answers denied when the server answers no name', async () => {
+    render(<TestComponent />)
+    const lookup = holdNameLookup()
+
+    const { postMessage } = sendPermissionRequest({
+      id: 1,
+      app: 'feeds',
+      permission: 'accounts/read',
+      restricted: false,
+    })
+    await lookup.named('')
+
+    // Left waiting, the request would hold the slot with nothing on screen.
+    await waitFor(() => {
+      expect(postMessage).toHaveBeenCalledWith(
+        { type: 'permission-result', id: 1, result: 'denied' },
+        '*'
+      )
+    })
+    expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
+  })
+
+  it("opens a later request's dialog on its own name, disarmed", async () => {
+    const user = userEvent.setup()
+    render(<TestComponent />)
+
+    sendPermissionRequest({
+      id: 1,
+      app: 'feeds',
+      permission: 'accounts/read',
+      restricted: false,
+    })
+    await user.click(await armedAllow())
+    await waitFor(() => {
+      expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
+    })
+
+    advance(1000)
+    const lookup = holdNameLookup()
+    sendPermissionRequest({
+      id: 2,
+      app: 'feeds',
+      permission: 'groups/write',
+      restricted: false,
+    })
+    await settled()
+    // The first request's name and armed Allow must not stand in for the
+    // second while its own name is on the way.
+    expect(
+      screen.queryByText('Read connected accounts')
+    ).not.toBeInTheDocument()
+    expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
+
+    await lookup.named('Change groups')
+    const allow = await screen.findByRole('button', { name: 'Allow' })
+    expect(screen.getByText('Change groups')).toBeInTheDocument()
+    expect(allow).toBeDisabled()
+  })
+
+  it("shows the server's name for the permission, never its code", async () => {
+    render(<TestComponent />)
+
+    sendPermissionRequest({
+      id: 1,
+      app: 'feeds',
+      permission: 'accounts/read',
+      restricted: false,
+    })
+    await waitFor(() => {
+      expect(screen.getByText('Read connected accounts')).toBeInTheDocument()
+    })
+    expect(screen.queryByText('accounts/read')).not.toBeInTheDocument()
+  })
+
+  it("does not hold a refused name against the app's next request", async () => {
+    render(<TestComponent />)
+    const lookup = holdNameLookup()
+
+    const { postMessage } = sendPermissionRequest({
+      id: 1,
+      app: 'feeds',
+      permission: PHISHING,
+      restricted: false,
+    })
+    await lookup.refused()
+    await waitFor(() => {
+      expect(postMessage).toHaveBeenCalledWith(
+        { type: 'permission-result', id: 1, result: 'denied' },
+        '*'
+      )
+    })
+
+    // The user was never asked, so no cooldown: past the gap between
+    // dialogs, the app's next request is put to them.
+    advance(1000)
+    mockFetch.mockImplementation(defaultRouter())
+    sendPermissionRequest({
+      id: 2,
+      app: 'feeds',
+      permission: 'accounts/read',
+      restricted: false,
+    })
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Allow' })).toBeInTheDocument()
+    })
+  })
+
+  it('arms Allow a second after the dialog appears, not after the request', async () => {
+    render(<TestComponent />)
+    const lookup = holdNameLookup()
+
+    sendPermissionRequest({
+      id: 1,
+      app: 'feeds',
+      permission: 'accounts/read',
+      restricted: false,
+    })
+    await waitFor(() => expect(nameCall()).toBeDefined())
+    // Longer than the arming delay, spent before there was a dialog.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1200))
+    })
+
+    await lookup.named('Read connected accounts')
+    const allow = await screen.findByRole('button', { name: 'Allow' })
+    expect(allow).toBeDisabled()
+    await armedAllow()
   })
 })
