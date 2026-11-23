@@ -931,10 +931,12 @@
         try { url = new URL(data.url, window.location.href); } catch (e) { url = null; }
         var method = typeof data.method === 'string' ? data.method.toUpperCase() : '';
         var init = null;
+        var shared = false;
         if (frameCarries(frame, url) && fetchMethods.indexOf(method) >= 0) {
             init = fetchInit(method, data);
-        } else if (sharedFile(frame, url, method)) {
+        } else if (sharedFile(frame, url, method) && !sharedMissing.has(url.href)) {
             init = sharedInit();
+            shared = true;
         }
         if (!init) {
             answer({ refused: true });
@@ -951,6 +953,7 @@
         requests.set(id, controller);
 
         fetch(url.href, init).then(function(response) {
+            if (shared) sharedAnswered(url.href, response.status);
             if (response.type === 'opaqueredirect') {
                 answer({ redirect: true });
                 return;
@@ -2221,6 +2224,24 @@
 
     function sharedInit() {
         return { method: 'GET', headers: new Headers(), credentials: 'omit', redirect: 'manual' };
+    }
+
+    // The shared files menu answered as not there, refused from then on for as
+    // long as this page lives. An app built with other React files than this
+    // menu's - before or after a React or build tool upgrade, or a third-party
+    // app - asks for names menu does not have, on every page view, and the
+    // server answers a missing file with nothing the browser keeps. Each of
+    // those asks cost a round trip before the app's own copy, and a request
+    // against the address's budget. Only a definite absence is kept: an error
+    // or a rate limit passes. Bounded, as a frame chooses the names: past the
+    // bound it starts again, which costs at most one more ask per name.
+    var sharedMissing = new Set();
+    var SHARED_MISSING_MAX = 64;
+
+    function sharedAnswered(href, status) {
+        if (status !== 404 && status !== 410) return;
+        if (sharedMissing.size >= SHARED_MISSING_MAX) sharedMissing.clear();
+        sharedMissing.add(href);
     }
 
     // True only when url resolves to this same origin. Relative paths resolve

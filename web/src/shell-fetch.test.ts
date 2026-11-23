@@ -929,3 +929,73 @@ describe('shell fetch: React’s shared files in menu’s assets', () => {
     ])
   })
 })
+
+// A shared file menu does not have: an app built with other React files than
+// this menu's asks for it on every page view, so the shell asks the server
+// once and refuses it from then on.
+describe('shell fetch: a shared file menu does not have', () => {
+  const status = (code: number) => () =>
+    Promise.resolve(new Response('', { status: code }))
+  const ask = (
+    shell: ReturnType<typeof boot>,
+    id: number,
+    url: string = SHARED
+  ) => shell.send({ type: 'fetch', id, url, method: 'GET', headers: [] })
+
+  it.each([404, 410])(
+    'asks the server once after a %i, and refuses it after',
+    async (code) => {
+      const shell = boot(status(code))
+      ask(shell, 50)
+      await shell.settle()
+      ask(shell, 51)
+      await shell.settle()
+      // THE POINT: the second ask costs no request, and the frame takes its
+      // own copy at once.
+      expect(shell.calls).toHaveLength(1)
+      expect(shell.results()).toEqual([
+        expect.objectContaining({ id: 50, status: code }),
+        { type: 'fetch.result', id: 51, refused: true },
+      ])
+    }
+  )
+
+  it.each([500, 503, 429])('asks again after a %i', async (code) => {
+    const shell = boot(status(code))
+    ask(shell, 52)
+    await shell.settle()
+    ask(shell, 53)
+    await shell.settle()
+    expect(shell.calls).toHaveLength(2)
+  })
+
+  it('still carries the other shared files, and the app’s own', async () => {
+    const shell = boot((call) =>
+      call.url.endsWith(SHARED)
+        ? status(404)()
+        : Promise.resolve(new Response('x', { status: 200 }))
+    )
+    ask(shell, 54)
+    await shell.settle()
+    ask(shell, 55, '/menu/assets/shared/react-B1g3_Xmn.js')
+    ask(shell, 56, '/feeds/assets/shared/react-dom-client-B4cgimk2.js')
+    await shell.settle()
+    expect(shell.calls).toHaveLength(3)
+  })
+
+  it('forgets them all past 64, and asks for the first again', async () => {
+    const shell = boot(status(404))
+    const name = (i: number) =>
+      `/menu/assets/shared/react-${String(i).padStart(8, '0')}.js`
+    for (let i = 0; i <= 64; i++) {
+      ask(shell, 100 + i, name(i))
+      await shell.settle()
+    }
+    expect(shell.calls).toHaveLength(65)
+    ask(shell, 200, name(0))
+    await shell.settle()
+    // THE POINT: a frame naming file after file cannot grow the list
+    // without bound.
+    expect(shell.calls).toHaveLength(66)
+  })
+})
