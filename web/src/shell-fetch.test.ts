@@ -678,6 +678,25 @@ describe('shell fetch: ends with the frame’s say-so', () => {
     expect(signal.aborted).toBe(true)
   })
 
+  // The outgoing page may still be loading a lazy chunk that imports React
+  // when the switch starts.
+  it('carries a shared file for the outgoing frame, without its headers', async () => {
+    const { shell } = await crossed()
+    shell.send({
+      type: 'fetch',
+      id: 20,
+      url: SHARED,
+      method: 'GET',
+      headers: [['Authorization', 'Bearer app-token']],
+    })
+    await shell.settle()
+
+    expect(shell.calls).toHaveLength(1)
+    // THE POINT: the outgoing frame's token goes nowhere near menu's path.
+    expect([...shell.calls[0].init.headers.keys()]).toEqual([])
+    expect(shell.results()).toMatchObject([{ id: 20, status: 201 }])
+  })
+
   // A frame that navigates itself stays the same window, so answers to the
   // page that left would reach whatever page it loaded next. They end as the
   // page goes: 'leaving' from the page, or, for bundles that send none, the
