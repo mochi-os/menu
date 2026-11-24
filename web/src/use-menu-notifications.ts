@@ -135,14 +135,17 @@ function getWebSocketUrl(): string {
 // SENDING app, so only a socket tagged with that app hears its events. The
 // session cookie authenticates but tags no app, and such a socket receives
 // core's own sends and nothing else - the bell sat silent on it. Minted fresh
-// on every connect so an expired token never wedges the reconnect loop.
+// on every connect so an expired token never wedges the reconnect loop. Asked
+// for by service: by path, a domain whose route covers /notifications mints
+// the route target's token instead. A core that predates asking by service
+// ignores the field and resolves the path beside it.
 async function mintNotificationsToken(): Promise<string | null> {
   try {
     const response = await fetch('/_/token', {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ app: 'notifications' }),
+      body: JSON.stringify({ app: 'notifications', service: 'notifications' }),
     })
     if (!response.ok) return null
     const data = (await response.json()) as { token?: string }
