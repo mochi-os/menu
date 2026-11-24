@@ -11,10 +11,7 @@ import {
   toast,
   getErrorMessage,
   applyNotificationsFrame,
-  websocketFailed,
-  websocketOpened,
   websocketProtocols,
-  websocketQueryToken,
   type Notification,
   type NotificationFrame,
 } from '@mochi/web'
@@ -128,13 +125,10 @@ function applyFrame(
 }
 
 // The token rides in the subprotocol, so it stays out of the URL and out of
-// every access log; only a page that has fallen back for a server which
-// ignores it puts the token back in the query string.
-function getWebSocketUrl(token: string): string {
+// every access log.
+function getWebSocketUrl(): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  const query = websocketQueryToken(token)
-  const parameter = query ? `&token=${encodeURIComponent(query)}` : ''
-  return `${protocol}//${window.location.host}/_/websocket?key=notifications${parameter}`
+  return `${protocol}//${window.location.host}/_/websocket?key=notifications`
 }
 
 // The socket must carry a notifications-app token: delivery is scoped by the
@@ -204,14 +198,9 @@ function connectWebSocket() {
 function openWebSocket(token: string) {
   try {
     const protocols = websocketProtocols(token)
-    const ws = new WebSocket(getWebSocketUrl(token), protocols)
+    const ws = new WebSocket(getWebSocketUrl(), protocols)
     wsState.instance = ws
-    // A handshake that never opens is how a server that ignores the token
-    // subprotocol presents itself, and the next attempt then falls back.
-    let established = false
     ws.onopen = () => {
-      established = true
-      websocketOpened(protocols)
       // The first open releases the list's first read, which then follows
       // the subscription and misses nothing.
       if (!gate.released) {
@@ -227,7 +216,6 @@ function openWebSocket(token: string) {
     }
     ws.onmessage = handleWebSocketMessage
     ws.onclose = () => {
-      if (!established) websocketFailed(protocols)
       gate.release()
       // Only the current socket may act here: a stale socket's late close
       // event must not null out a replacement and spawn a duplicate
