@@ -934,7 +934,7 @@
         var shared = false;
         if (frameCarries(frame, url) && fetchMethods.indexOf(method) >= 0) {
             init = fetchInit(method, data);
-        } else if (sharedFile(frame, url, method) && !sharedMissing.has(url.href)) {
+        } else if (sharedFile(frame, url, method) && !sharedMissing.has(url.pathname)) {
             init = sharedInit();
             shared = true;
         }
@@ -953,7 +953,7 @@
         requests.set(id, controller);
 
         fetch(url.href, init).then(function(response) {
-            if (shared) sharedAnswered(url.href, response.status);
+            if (shared) sharedAnswered(url.pathname, response.status);
             if (response.type === 'opaqueredirect') {
                 answer({ redirect: true });
                 return;
@@ -2235,13 +2235,15 @@
     // against the address's budget. Only a definite absence is kept: an error
     // or a rate limit passes. Bounded, as a frame chooses the names: past the
     // bound it starts again, which costs at most one more ask per name.
+    // Kept by path, not href: a '#x' or a bare '?' changes the href but not
+    // the file the server answers, and would ask for a kept miss again.
     var sharedMissing = new Set();
     var SHARED_MISSING_MAX = 64;
 
-    function sharedAnswered(href, status) {
+    function sharedAnswered(path, status) {
         if (status !== 404 && status !== 410) return;
         if (sharedMissing.size >= SHARED_MISSING_MAX) sharedMissing.clear();
-        sharedMissing.add(href);
+        sharedMissing.add(path);
     }
 
     // True only when url resolves to this same origin. Relative paths resolve

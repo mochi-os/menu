@@ -979,6 +979,24 @@ describe('shell fetch: a shared file menu does not have', () => {
     }
   )
 
+  it.each([
+    ['a fragment', SHARED + '#x'],
+    ['a bare ?', SHARED + '?'],
+  ])('refuses it again when asked with %s', async (_name, url) => {
+    const shell = boot(status(404))
+    ask(shell, 57)
+    await shell.settle()
+    ask(shell, 58, url)
+    await shell.settle()
+    // THE POINT: the same file under another href is still the same miss.
+    expect(shell.calls).toHaveLength(1)
+    expect(shell.results()[1]).toEqual({
+      type: 'fetch.result',
+      id: 58,
+      refused: true,
+    })
+  })
+
   it.each([500, 503, 429])('asks again after a %i', async (code) => {
     const shell = boot(status(code))
     ask(shell, 52)
