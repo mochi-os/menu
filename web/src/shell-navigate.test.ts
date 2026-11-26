@@ -751,6 +751,50 @@ describe('shell token: a response from before a navigation is dead on arrival', 
     expect(refreshes).toEqual([])
   })
 
+  it('carries the refresh on for a frame replaced in its app whose own mint failed', async () => {
+    vi.useFakeTimers()
+    const frames = watch_frames()
+    const tokens = deferredTokens()
+    const shell = boot({ token: tokens.token })
+
+    shell.send({ type: 'ready' })
+    await shell.settle()
+    tokens.take('feeds').resolve({ app: 'feeds-entity', token: 'feeds-token' })
+    await shell.settle() // feeds' refresh timer armed
+
+    // The refresh fires and its mint goes in flight...
+    vi.advanceTimersByTime(10 * 60 * 1000)
+    await shell.settle()
+    const refresh = tokens.take('feeds')
+    // ...the page reloads in its frame, which the shell loads again in a new
+    // frame of the same app...
+    shell.send({ type: 'ready', path: '/feeds/' })
+    await shell.settle()
+    sendFromCurrent({ type: 'ready' })
+    await shell.settle()
+    // ...whose own mint fails.
+    tokens.take('feeds').reject(new Error('mint failed'))
+    await shell.settle()
+
+    // The refresh lands for the frame it is no longer for, and goes nowhere;
+    // ten minutes on, the next is the new frame's.
+    refresh.resolve({ app: 'feeds-entity', token: 'feeds-token' })
+    await shell.settle()
+    vi.advanceTimersByTime(10 * 60 * 1000)
+    await shell.settle()
+    tokens.take('feeds').resolve({ app: 'feeds-entity', token: 'later-token' })
+    await shell.settle()
+
+    expect(frames).toHaveLength(2)
+    const refreshes = (index: number) =>
+      frames[index].messages.filter((m) => m.type === 'token-refresh')
+    expect(refreshes(0)).toEqual([])
+    // THE POINT: the new frame is not left without a token for good.
+    expect(refreshes(1)).toEqual([
+      { type: 'token-refresh', token: 'later-token', asset: '' },
+    ])
+  })
+
   it('relays the asset token to the iframe on init and on every refresh', async () => {
     vi.useFakeTimers()
     const frames = watch_frames()

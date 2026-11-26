@@ -609,6 +609,7 @@
         // but we refresh periodically to handle session invalidation gracefully.
         var epoch = navigationEpoch;
         tokenRefreshTimer = setTimeout(function() {
+            tokenRefreshTimer = null;
             if (epoch !== navigationEpoch) return;
             // The page the token goes to: one that leaves its frame while the
             // fetch is in flight takes it nowhere (frameLeft).
@@ -619,7 +620,14 @@
                 // Navigated while the fetch was in flight: this token belongs
                 // to the previous app, and the current iframe must not see it.
                 if (epoch !== navigationEpoch) return;
-                if (frame !== iframe || frameState(frame).page !== page) return;
+                // The frame was replaced in the same app: its own 'ready'
+                // arms its refresh, unless its mint failed, when this one
+                // carries on for it.
+                if (frame !== iframe) {
+                    if (!tokenRefreshTimer) scheduleTokenRefresh(appName);
+                    return;
+                }
+                if (frameState(frame).page !== page) return;
                 postToIframe({ type: 'token-refresh', token: data.token || '', asset: data.asset || '' });
                 scheduleTokenRefresh(appName);
             }).catch(function() {
