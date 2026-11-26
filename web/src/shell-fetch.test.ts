@@ -736,6 +736,95 @@ describe('shell fetch: ends with the frame’s say-so', () => {
     expect(signal.aborted).toBe(true)
   })
 
+  // A page reloading itself in its frame (page-load recovery, a granted
+  // permission): the page after it asks for its scripts as it parses, before
+  // the frame fires load.
+  it('keeps the next page’s requests when the page before said it was leaving', async () => {
+    const shell = boot(() => new Promise(() => {}))
+    shell.iframe.dispatchEvent(new Event('load'))
+    shell.send({ type: 'leaving' })
+    shell.send({
+      type: 'fetch',
+      id: 16,
+      url: '/feeds/assets/index-a.js',
+      method: 'GET',
+      headers: [],
+    })
+    await shell.settle()
+    const signal = shell.calls[0].init.signal as AbortSignal
+
+    shell.iframe.dispatchEvent(new Event('load'))
+    // THE POINT: ended, the page waited out its loader's minute before it ran.
+    expect(signal.aborted).toBe(false)
+
+    // A page leaving after it without saying so is still ended by the load.
+    shell.send({
+      type: 'fetch',
+      id: 17,
+      url: '/feeds/-/slow',
+      method: 'GET',
+      headers: [],
+    })
+    await shell.settle()
+    const next = shell.calls[1].init.signal as AbortSignal
+    shell.iframe.dispatchEvent(new Event('load'))
+    expect(next.aborted).toBe(true)
+  })
+
+  // As Chrome has it: the page that goes says 'leaving' with no source, which
+  // is not heard, and the next page names itself on the requests it makes as
+  // it parses, before the frame's load.
+  it('ends the page before’s requests when the next page names itself, and keeps the new page’s through the load', async () => {
+    const shell = boot(() => new Promise(() => {}))
+    shell.send({
+      type: 'fetch',
+      id: 18,
+      url: '/feeds/-/slow',
+      method: 'GET',
+      headers: [],
+      page: 1,
+    })
+    shell.iframe.dispatchEvent(new Event('load'))
+    await shell.settle()
+    const before = shell.calls[0].init.signal as AbortSignal
+    expect(before.aborted).toBe(false)
+
+    shell.send({
+      type: 'fetch',
+      id: 19,
+      url: '/feeds/assets/index-a.js',
+      method: 'GET',
+      headers: [],
+      page: 2,
+    })
+    await shell.settle()
+    expect(before.aborted).toBe(true)
+    const next = shell.calls[1].init.signal as AbortSignal
+
+    shell.iframe.dispatchEvent(new Event('load'))
+    // THE POINT: ended, the page waited out its loader's minute before it ran.
+    expect(next.aborted).toBe(false)
+  })
+
+  it('ends nothing as the frame’s first page names itself', async () => {
+    const shell = boot(() => new Promise(() => {}))
+    for (const id of [26, 27]) {
+      shell.send({
+        type: 'fetch',
+        id,
+        url: '/feeds/-/slow',
+        method: 'GET',
+        headers: [],
+        page: 1,
+      })
+    }
+    await shell.settle()
+    shell.iframe.dispatchEvent(new Event('load'))
+    expect(
+      shell.calls.map((call) => (call.init.signal as AbortSignal).aborted)
+    ).toEqual([false, false])
+  })
+
   it('tells the frame the bridge is there', async () => {
     const shell = boot()
     shell.send({ type: 'ready' })
@@ -836,6 +925,26 @@ describe('shell fetch: a page’s own channel', () => {
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(heard).toEqual([])
     expect(shell.results()).toEqual([])
+  })
+
+  it('keeps the channel of the page after one that said it was leaving', async () => {
+    const shell = boot()
+    shell.iframe.dispatchEvent(new Event('load'))
+    shell.send({ type: 'leaving' })
+    // The next page offers its channel and asks as it parses...
+    const { port, heard } = offer(shell)
+    // ...and the frame fires load only after.
+    shell.iframe.dispatchEvent(new Event('load'))
+    port.postMessage({
+      type: 'fetch',
+      id: 25,
+      url: '/feeds/assets/index-a.js',
+      method: 'GET',
+      headers: [],
+    })
+    // THE POINT: the channel is still open, so the page hears its answer.
+    await vi.waitFor(() => expect(heard).toHaveLength(1))
+    expect(heard[0]).toMatchObject({ type: 'fetch.result', id: 25 })
   })
 
   it('answers nothing to the frame’s window for a page that has left', async () => {

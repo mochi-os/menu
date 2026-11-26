@@ -1032,7 +1032,9 @@
     // as it goes, and the frame fires 'load' for every page after its first.
     // `answered` is whether this page's 'ready' was answered; `page` counts
     // the pages that have gone, so an answer still being prepared for one
-    // never reaches the next; `loads` counts the frame's loads.
+    // never reaches the next; `loads` counts the frame's loads; `name` is the
+    // name of the page now in it (framePage); `left` is whether the page
+    // before it was seen to go since the frame last loaded.
     var frameStates = new WeakMap();
     function frameState(frame) {
         var state = frameStates.get(frame);
@@ -1069,13 +1071,36 @@
         }
     }
 
-    // A backstop for app bundles that send no 'leaving': every load after the
-    // frame's first is a page the shell did not put there.
+    // A page names itself on what it asks through the frame's window: its
+    // document's start (performance.timeOrigin), which every script in it
+    // shares. A name the frame has not had is the next page, and the one
+    // before it has gone: its requests end here, where 'leaving' would have
+    // ended them, which is not always heard - Chrome delivers a message posted
+    // as a page goes with no source, and this handler cannot take that as the
+    // frame's. The frame's own first page has none before it.
+    function framePage(frame, name) {
+        if (typeof name !== 'number' || !isFinite(name)) return;
+        var state = frameState(frame);
+        if (state.name === name) return;
+        var before = state.name !== undefined || state.loads > 0;
+        state.name = name;
+        if (before) frameLeft(frame);
+        state.left = true;
+    }
+
+    // A backstop for app bundles that send no 'leaving' and name no page:
+    // every load after the frame's first is a page the shell did not put
+    // there. A page that said it was leaving, or whose successor has named
+    // itself, has had its requests ended already, and the page after it asks
+    // for its scripts as it parses, before the frame's load: ending the
+    // frame's requests again here would end those, and the page would wait
+    // out its loader's timeouts before it ran.
     function watchFrame(frame) {
         frame.addEventListener('load', function() {
             var state = frameState(frame);
             state.loads++;
-            if (state.loads > 1) frameLeft(frame);
+            if (state.loads > 1 && !state.left) frameLeft(frame);
+            state.left = false;
         });
     }
 
@@ -2466,6 +2491,7 @@
                 // The page is going (pagehide): end its requests before the
                 // next page in this window can hear their answers.
                 frameLeft(iframe);
+                frameState(iframe).left = true;
                 break;
 
             case 'ready':
@@ -2663,6 +2689,7 @@
                 break;
 
             case 'fetch':
+                framePage(iframe, data.page);
                 handleFetch(data, iframe);
                 break;
 
