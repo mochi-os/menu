@@ -954,8 +954,12 @@
         try { url = new URL(data.url, window.location.href); } catch (e) { url = null; }
         var method = typeof data.method === 'string' ? data.method.toUpperCase() : '';
         var init = null;
+        var shared = false;
         if (frameCarries(frame, url) && fetchMethods.indexOf(method) >= 0) {
             init = fetchInit(method, data);
+        } else if (sharedFile(frame, url, method) && !sharedMissing.has(url.pathname)) {
+            init = sharedInit();
+            shared = true;
         }
         if (!init) {
             answer({ refused: true });
@@ -972,6 +976,7 @@
         requests.set(id, controller);
 
         fetch(url.href, init).then(function(response) {
+            if (shared) sharedAnswered(url.pathname, response.status);
             if (response.type === 'opaqueredirect') {
                 answer({ redirect: true });
                 return;
@@ -2222,6 +2227,48 @@
         return rootPath(url.pathname);
     }
 
+    // React's shared files (lib/web, shared-react.js): every app's build carries
+    // the same fixed files, and the copy in menu's assets is the one the
+    // browser keeps for all of them, so any app's frame may have it carried.
+    // One folder of menu's, by GET, a name of the shape the build gives the
+    // files and nothing else: no query, and no '%', '.' or '/' past the folder
+    // that the server could read as another path. They are public static
+    // files, so the request sends none of the frame's headers - its app token
+    // never reaches menu's path - and, as every carried request, no cookies.
+    // The frame runs a file only when its bytes are the ones its own build
+    // holds (loader.js).
+    var SHARED_FILE = /^\/menu\/assets\/shared\/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8}\.js$/;
+
+    function sharedFile(frame, url, method) {
+        if (!url || url.origin !== window.location.origin || url.search !== '') return false;
+        if (method !== 'GET' || frameApp(frame) === null) return false;
+        return SHARED_FILE.test(url.pathname);
+    }
+
+    function sharedInit() {
+        return { method: 'GET', headers: new Headers(), credentials: 'omit', redirect: 'manual' };
+    }
+
+    // The shared files menu answered as not there, refused from then on for as
+    // long as this page lives. An app built with other React files than this
+    // menu's - before or after a React or build tool upgrade, or a third-party
+    // app - asks for names menu does not have, on every page view, and the
+    // server answers a missing file with nothing the browser keeps. Each of
+    // those asks cost a round trip before the app's own copy, and a request
+    // against the address's budget. Only a definite absence is kept: an error
+    // or a rate limit passes. Bounded, as a frame chooses the names: past the
+    // bound it starts again, which costs at most one more ask per name.
+    // Kept by path, not href: a '#x' or a bare '?' changes the href but not
+    // the file the server answers, and would ask for a kept miss again.
+    var sharedMissing = new Set();
+    var SHARED_MISSING_MAX = 64;
+
+    function sharedAnswered(path, status) {
+        if (status !== 404 && status !== 410) return;
+        if (sharedMissing.size >= SHARED_MISSING_MAX) sharedMissing.clear();
+        sharedMissing.add(path);
+    }
+
     // True only when url resolves to this same origin. Relative paths resolve
     // against the shell origin and pass; absolute off-origin URLs (and anything
     // unparseable, including javascript:/data:) fail closed. So does a path
@@ -2595,8 +2642,14 @@
                 // top window owns the real history. Pop here; popstate above
                 // re-renders the iframe at the previous path. Never below the
                 // entry the shell started at, or the app walks the user off
-                // the site.
-                if (navigating || shellHistoryDepth <= 0) break;
+                // the site: there, say so, and the page goes where it would
+                // instead - a page closing on nothing to go back to otherwise
+                // leaves the user on an empty screen.
+                if (navigating) break;
+                if (shellHistoryDepth <= 0) {
+                    postToIframe({ type: 'navigate-back-refused' });
+                    break;
+                }
                 guardLeave(function() {
                     shellHistoryDepth--;
                     window.history.back();
