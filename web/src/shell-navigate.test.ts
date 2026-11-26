@@ -723,6 +723,34 @@ describe('shell token: a response from before a navigation is dead on arrival', 
     ])
   })
 
+  it('drops a refresh in flight when the page leaves its frame', async () => {
+    vi.useFakeTimers()
+    const frames = watch_frames()
+    const tokens = deferredTokens()
+    const shell = boot({ token: tokens.token })
+
+    shell.send({ type: 'ready' })
+    await shell.settle()
+    tokens.take('feeds').resolve({ app: 'feeds-entity', token: 'feeds-token' })
+    await shell.settle() // feeds' refresh timer armed
+
+    // The refresh fires and its mint goes in flight...
+    vi.advanceTimersByTime(10 * 60 * 1000)
+    await shell.settle()
+    // ...and the page leaves its frame before it resolves.
+    shell.send({ type: 'leaving' })
+    await shell.settle()
+    tokens.take('feeds').resolve({ app: 'feeds-entity', token: 'feeds-token' })
+    await shell.settle()
+
+    const refreshes = frames.flatMap((f) =>
+      f.messages.filter((m) => m.type === 'token-refresh')
+    )
+    // THE POINT: the token goes to no page; it went to whichever page the
+    // frame had loaded next.
+    expect(refreshes).toEqual([])
+  })
+
   it('relays the asset token to the iframe on init and on every refresh', async () => {
     vi.useFakeTimers()
     const frames = watch_frames()

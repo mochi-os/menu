@@ -610,10 +610,16 @@
         var epoch = navigationEpoch;
         tokenRefreshTimer = setTimeout(function() {
             if (epoch !== navigationEpoch) return;
+            // The page the token goes to: one that leaves its frame while the
+            // fetch is in flight takes it nowhere (frameLeft).
+            var frame = iframe;
+            if (!frame) return;
+            var page = frameState(frame).page;
             fetchToken(appName).then(function(data) {
                 // Navigated while the fetch was in flight: this token belongs
                 // to the previous app, and the current iframe must not see it.
                 if (epoch !== navigationEpoch) return;
+                if (frame !== iframe || frameState(frame).page !== page) return;
                 postToIframe({ type: 'token-refresh', token: data.token || '', asset: data.asset || '' });
                 scheduleTokenRefresh(appName);
             }).catch(function() {
@@ -1032,9 +1038,7 @@
     // as it goes, and the frame fires 'load' for every page after its first.
     // `answered` is whether this page's 'ready' was answered; `page` counts
     // the pages that have gone, so an answer still being prepared for one
-    // never reaches the next; `loads` counts the frame's loads; `name` is the
-    // name of the page now in it (framePage); `left` is whether the page
-    // before it was seen to go since the frame last loaded.
+    // never reaches the next; `loads` counts the frame's loads.
     var frameStates = new WeakMap();
     function frameState(frame) {
         var state = frameStates.get(frame);
@@ -1061,46 +1065,32 @@
 
     // The page in this frame has gone. Its requests end now, before the next
     // page can listen for their answers, and the token refresh stops: it
-    // posts to whatever page the frame holds.
-    function frameLeft(frame) {
+    // posts to whatever page the frame holds. At the frame's load (loaded),
+    // the page now in it may be the one that asked for some of them: a page
+    // asks for its scripts as it parses, before its load, and 'leaving' from
+    // the page before is not always heard (Chrome delivers a message posted
+    // as a page goes with no source, which the handler cannot take as the
+    // frame's). It is told which ended, by their ids alone, and asks again
+    // for its own; whatever page it is learns nothing else.
+    function frameLeft(frame, loaded) {
         frameState(frame).page++;
-        fetchAbortFrame(frame);
+        var ended = fetchAbortFrame(frame);
         if (frame === iframe && tokenRefreshTimer) {
             clearTimeout(tokenRefreshTimer);
             tokenRefreshTimer = null;
         }
+        if (loaded && ended.length > 0 && frame.contentWindow) {
+            frame.contentWindow.postMessage({ type: 'fetch.ended', ids: ended }, '*');
+        }
     }
 
-    // A page names itself on what it asks through the frame's window: its
-    // document's start (performance.timeOrigin), which every script in it
-    // shares. A name the frame has not had is the next page, and the one
-    // before it has gone: its requests end here, where 'leaving' would have
-    // ended them, which is not always heard - Chrome delivers a message posted
-    // as a page goes with no source, and this handler cannot take that as the
-    // frame's. The frame's own first page has none before it.
-    function framePage(frame, name) {
-        if (typeof name !== 'number' || !isFinite(name)) return;
-        var state = frameState(frame);
-        if (state.name === name) return;
-        var before = state.name !== undefined || state.loads > 0;
-        state.name = name;
-        if (before) frameLeft(frame);
-        state.left = true;
-    }
-
-    // A backstop for app bundles that send no 'leaving' and name no page:
-    // every load after the frame's first is a page the shell did not put
-    // there. A page that said it was leaving, or whose successor has named
-    // itself, has had its requests ended already, and the page after it asks
-    // for its scripts as it parses, before the frame's load: ending the
-    // frame's requests again here would end those, and the page would wait
-    // out its loader's timeouts before it ran.
+    // A backstop for app bundles that send no 'leaving': every load after the
+    // frame's first is a page the shell did not put there.
     function watchFrame(frame) {
         frame.addEventListener('load', function() {
             var state = frameState(frame);
             state.loads++;
-            if (state.loads > 1 && !state.left) frameLeft(frame);
-            state.left = false;
+            if (state.loads > 1) frameLeft(frame, true);
         });
     }
 
@@ -1138,8 +1128,11 @@
 
     // A frame being removed takes its requests with it, as its own would go,
     // and so does a page leaving its frame, whose channels close with it.
+    // Answers the ids of the requests ended that came through the frame's
+    // window.
     function fetchAbortFrame(frame) {
-        if (!frame) return;
+        var ended = [];
+        if (!frame) return ended;
         var state = frameState(frame);
         var ports = state.ports;
         state.ports = [];
@@ -1149,9 +1142,13 @@
             var requests = fetchRequests.get(requester);
             if (!requests) return;
             fetchRequests.delete(requester);
-            requests.forEach(function(controller) { controller.abort(); });
+            requests.forEach(function(controller, id) {
+                controller.abort();
+                if (requester === frame.contentWindow) ended.push(id);
+            });
         });
         ports.forEach(function(port) { port.close(); });
+        return ended;
     }
 
     // WebAuthn bridge: the iframe's opaque origin makes navigator.credentials
@@ -2491,7 +2488,6 @@
                 // The page is going (pagehide): end its requests before the
                 // next page in this window can hear their answers.
                 frameLeft(iframe);
-                frameState(iframe).left = true;
                 break;
 
             case 'ready':
@@ -2689,7 +2685,6 @@
                 break;
 
             case 'fetch':
-                framePage(iframe, data.page);
                 handleFetch(data, iframe);
                 break;
 
