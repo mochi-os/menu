@@ -678,6 +678,25 @@ describe('shell fetch: ends with the frame’s say-so', () => {
     expect(signal.aborted).toBe(true)
   })
 
+  // The outgoing page may still be loading a lazy chunk that imports React
+  // when the switch starts.
+  it('carries a shared file for the outgoing frame, without its headers', async () => {
+    const { shell } = await crossed()
+    shell.send({
+      type: 'fetch',
+      id: 20,
+      url: SHARED,
+      method: 'GET',
+      headers: [['Authorization', 'Bearer app-token']],
+    })
+    await shell.settle()
+
+    expect(shell.calls).toHaveLength(1)
+    // THE POINT: the outgoing frame's token goes nowhere near menu's path.
+    expect([...shell.calls[0].init.headers.keys()]).toEqual([])
+    expect(shell.results()).toMatchObject([{ id: 20, status: 201 }])
+  })
+
   // A frame that navigates itself stays the same window, so answers to the
   // page that left would reach whatever page it loaded next. They end as the
   // page goes: 'leaving' from the page, or, for bundles that send none, the
@@ -841,5 +860,179 @@ describe('shell fetch: a page’s own channel', () => {
     )
     await shell.settle()
     expect(shell.results()).toEqual([])
+  })
+})
+
+// React's shared files: any app's frame may have menu's copy carried, and
+// nothing beside them, with none of the frame's own headers.
+const SHARED = '/menu/assets/shared/react-dom-client-B4cgimk2.js'
+
+describe('shell fetch: React’s shared files in menu’s assets', () => {
+  it('carries one for another app’s frame, without the frame’s headers', async () => {
+    const shell = boot()
+    shell.send({
+      type: 'fetch',
+      id: 40,
+      url: SHARED,
+      method: 'GET',
+      headers: [
+        ['Authorization', 'Bearer app-token'],
+        ['X-Other', 'value'],
+      ],
+    })
+    await shell.settle()
+    expect(shell.calls).toHaveLength(1)
+    const { url, init } = shell.calls[0]
+    expect(url).toBe('http://localhost:3000' + SHARED)
+    expect(init.method).toBe('GET')
+    // THE POINT: the frame's app token never reaches menu's path.
+    expect([...init.headers.keys()]).toEqual([])
+    expect(init.credentials).toBe('omit')
+    expect(init.redirect).toBe('manual')
+    expect(shell.results()[0]).toMatchObject({ id: 40, status: 201 })
+  })
+
+  it('carries one for the root app’s frame', async () => {
+    const shell = boot(undefined, '/')
+    shell.send({
+      type: 'fetch',
+      id: 41,
+      url: SHARED,
+      method: 'GET',
+      headers: [],
+    })
+    await shell.settle()
+    expect(shell.calls).toHaveLength(1)
+  })
+
+  it.each([
+    ['POST', 'POST', SHARED],
+    ['HEAD', 'HEAD', SHARED],
+    ['a query', 'GET', SHARED + '?x=1'],
+    ['a stylesheet', 'GET', '/menu/assets/shared/react-B4cgimk2.css'],
+    ['a name with no hash', 'GET', '/menu/assets/shared/react.js'],
+    ['a hash too short', 'GET', '/menu/assets/shared/react-B4cgimk.js'],
+    ['a folder below', 'GET', '/menu/assets/shared/x/react-B4cgimk2.js'],
+    ['menu’s other assets', 'GET', '/menu/assets/index-B4cgimk2.js'],
+    ['a climb out', 'GET', '/menu/assets/shared/../index-B4cgimk2.js'],
+    ['an encoded climb', 'GET', '/menu/assets/shared/%2e%2e/index-B4cgimk2.js'],
+    ['an encoded slash', 'GET', '/menu/assets/shared/x%2freact-B4cgimk2.js'],
+    ['an empty segment', 'GET', '/menu//assets/shared/react-B4cgimk2.js'],
+    ['menu’s actions', 'GET', '/menu/-/apps'],
+    ['another server', 'GET', 'https://evil.example' + SHARED],
+    ['protocol-relative', 'GET', '//evil.example' + SHARED],
+  ])('refuses %s', async (_name, method, url) => {
+    const shell = boot()
+    shell.send({ type: 'fetch', id: 42, url, method, headers: [] })
+    await shell.settle()
+    expect(shell.calls).toHaveLength(0)
+    expect(shell.results()).toEqual([
+      { type: 'fetch.result', id: 42, refused: true },
+    ])
+  })
+
+  it('refuses a frame with no stamp', async () => {
+    const shell = boot()
+    delete shell.iframe.dataset.app
+    shell.send({
+      type: 'fetch',
+      id: 43,
+      url: SHARED,
+      method: 'GET',
+      headers: [],
+    })
+    await shell.settle()
+    expect(shell.calls).toHaveLength(0)
+    expect(shell.results()).toEqual([
+      { type: 'fetch.result', id: 43, refused: true },
+    ])
+  })
+})
+
+// A shared file menu does not have: an app built with other React files than
+// this menu's asks for it on every page view, so the shell asks the server
+// once and refuses it from then on.
+describe('shell fetch: a shared file menu does not have', () => {
+  const status = (code: number) => () =>
+    Promise.resolve(new Response('', { status: code }))
+  const ask = (
+    shell: ReturnType<typeof boot>,
+    id: number,
+    url: string = SHARED
+  ) => shell.send({ type: 'fetch', id, url, method: 'GET', headers: [] })
+
+  it.each([404, 410])(
+    'asks the server once after a %i, and refuses it after',
+    async (code) => {
+      const shell = boot(status(code))
+      ask(shell, 50)
+      await shell.settle()
+      ask(shell, 51)
+      await shell.settle()
+      // THE POINT: the second ask costs no request, and the frame takes its
+      // own copy at once.
+      expect(shell.calls).toHaveLength(1)
+      expect(shell.results()).toEqual([
+        expect.objectContaining({ id: 50, status: code }),
+        { type: 'fetch.result', id: 51, refused: true },
+      ])
+    }
+  )
+
+  it.each([
+    ['a fragment', SHARED + '#x'],
+    ['a bare ?', SHARED + '?'],
+  ])('refuses it again when asked with %s', async (_name, url) => {
+    const shell = boot(status(404))
+    ask(shell, 57)
+    await shell.settle()
+    ask(shell, 58, url)
+    await shell.settle()
+    // THE POINT: the same file under another href is still the same miss.
+    expect(shell.calls).toHaveLength(1)
+    expect(shell.results()[1]).toEqual({
+      type: 'fetch.result',
+      id: 58,
+      refused: true,
+    })
+  })
+
+  it.each([500, 503, 429])('asks again after a %i', async (code) => {
+    const shell = boot(status(code))
+    ask(shell, 52)
+    await shell.settle()
+    ask(shell, 53)
+    await shell.settle()
+    expect(shell.calls).toHaveLength(2)
+  })
+
+  it('still carries the other shared files, and the app’s own', async () => {
+    const shell = boot((call) =>
+      call.url.endsWith(SHARED)
+        ? status(404)()
+        : Promise.resolve(new Response('x', { status: 200 }))
+    )
+    ask(shell, 54)
+    await shell.settle()
+    ask(shell, 55, '/menu/assets/shared/react-B1g3_Xmn.js')
+    ask(shell, 56, '/feeds/assets/shared/react-dom-client-B4cgimk2.js')
+    await shell.settle()
+    expect(shell.calls).toHaveLength(3)
+  })
+
+  it('forgets them all past 64, and asks for the first again', async () => {
+    const shell = boot(status(404))
+    const name = (i: number) =>
+      `/menu/assets/shared/react-${String(i).padStart(8, '0')}.js`
+    for (let i = 0; i <= 64; i++) {
+      ask(shell, 100 + i, name(i))
+      await shell.settle()
+    }
+    expect(shell.calls).toHaveLength(65)
+    ask(shell, 200, name(0))
+    await shell.settle()
+    // THE POINT: a frame naming file after file cannot grow the list
+    // without bound.
+    expect(shell.calls).toHaveLength(66)
   })
 })

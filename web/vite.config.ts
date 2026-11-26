@@ -35,11 +35,14 @@ function shellScript(): Plugin {
 }
 
 // The shell page itself, never in the frame: native modules (see mochiPlugin's
-// frame option); core loads its entry as one. The menu has no routes of its
+// frame option); core loads its entry as one. shared: it also hosts React's
+// shared files, which the shell carries to every app's frame, so the browser
+// keeps one copy for all of them (shell.js). The menu has no routes of its
 // own, so no router plugin.
 export default configuration({
   directory: __dirname,
   frame: false,
+  shared: true,
   router: false,
   plugins: [shellScript()],
 })
