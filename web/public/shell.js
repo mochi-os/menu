@@ -79,6 +79,17 @@
     // cache, rather than from the network on every page view. A shell older
     // than the bridge names no frame, and the page loads its code itself.
     var FRAME_NAME = 'mochi:bridge';
+    // The secret every frame's address carries (_frame, shellSrc), which the
+    // page the shell asked for offers back with its own channel (iframe-shim.js,
+    // 'frame'): a page a redirect or the frame's own navigation put there has
+    // an address without it. One per shell page, so a frame's address repeats
+    // within it and the browser keeps the page it loaded.
+    var FRAME_SECRET = (function() {
+        var bytes = crypto.getRandomValues(new Uint8Array(16));
+        var text = '';
+        for (var i = 0; i < bytes.length; i++) text += (bytes[i] + 256).toString(16).slice(1);
+        return text;
+    })();
     // The value of the root app's frame's second stamp (stampFrame). Set
     // here, before the first frame is made and stamped.
     var ROOT_STAMP = 'true';
@@ -363,11 +374,11 @@
         progressBar.style.opacity = '0';
     }
 
-    // Remove every _shell parameter, including re-serialized forms such as
-    // _shell=%5B1%2C1%5D: the marker is shell-private and must not reach the
-    // address bar or be tagged twice.
+    // Remove every _shell and _frame parameter, including re-serialized forms
+    // such as _shell=%5B1%2C1%5D: the markers are shell-private and must not
+    // reach the address bar or be tagged twice.
     function stripShell(url) {
-        return url.replace(/[?&]_shell=[^&#]*/g, function(match) {
+        return url.replace(/[?&]_(?:shell|frame)=[^&#]*/g, function(match) {
             return match.charAt(0) === '?' ? '?' : '';
         }).replace(/\?&/, '?').replace(/\?(#|$)/, '$1');
     }
@@ -384,7 +395,7 @@
             hash = url.slice(cut);
             url = url.slice(0, cut);
         }
-        return url + (url.indexOf('?') >= 0 ? '&' : '?') + '_shell=1' + hash;
+        return url + (url.indexOf('?') >= 0 ? '&' : '?') + '_shell=1&_frame=' + FRAME_SECRET + hash;
     }
 
     // Whether the mounted page holds edits it has not saved, as it last said.
@@ -628,7 +639,12 @@
                     return;
                 }
                 if (frameState(frame).page !== page) return;
-                postToIframe({ type: 'token-refresh', token: data.token || '', asset: data.asset || '' });
+                // On the page's own channel, which no page the frame loads
+                // after it can hear: a page without one is handed nothing,
+                // and the next to say ready arms the refresh again.
+                var channel = frameState(frame).channel;
+                if (!channel) return;
+                channel.postMessage({ type: 'token-refresh', token: data.token || '', asset: data.asset || '' });
                 scheduleTokenRefresh(appName);
             }).catch(function() {
                 // Token refresh failed — session may be expired
@@ -672,10 +688,11 @@
     }
 
     // The frame's init carries both values whole.
-    function postInit(msg) {
+    // On the page's own channel: it carries the token and who is signed in.
+    function postInit(msg, channel) {
         postedAppearance = msg.theme;
         postedColorTheme = JSON.stringify(msg.colorTheme || null);
-        postToIframe(msg);
+        channel.postMessage(msg);
     }
 
     window.addEventListener('mochi-sidebar-toggle', function() {
@@ -1046,12 +1063,14 @@
     // as it goes, and the frame fires 'load' for every page after its first.
     // `answered` is whether this page's 'ready' was answered; `page` counts
     // the pages that have gone, so an answer still being prepared for one
-    // never reaches the next; `loads` counts the frame's loads.
+    // never reaches the next; `loads` counts the frame's loads; `channel` is
+    // the page's own, offered with the frame's secret ('frame'), the one way
+    // its token reaches it.
     var frameStates = new WeakMap();
     function frameState(frame) {
         var state = frameStates.get(frame);
         if (!state) {
-            state = { answered: false, page: 0, loads: 0, ports: [] };
+            state = { answered: false, page: 0, loads: 0, ports: [], channel: null };
             frameStates.set(frame, state);
         }
         return state;
@@ -1081,7 +1100,12 @@
     // frame's). It is told which ended, by their ids alone, and asks again
     // for its own; whatever page it is learns nothing else.
     function frameLeft(frame, loaded) {
-        frameState(frame).page++;
+        var state = frameState(frame);
+        state.page++;
+        if (state.channel) {
+            state.channel.close();
+            state.channel = null;
+        }
         var ended = fetchAbortFrame(frame);
         if (frame === iframe && tokenRefreshTimer) {
             clearTimeout(tokenRefreshTimer);
@@ -1100,6 +1124,26 @@
             state.loads++;
             if (state.loads > 1) frameLeft(frame, true);
         });
+    }
+
+    // A frame's first page that offered no channel with the frame's secret is
+    // not the page the shell asked for: a redirect, or the frame navigating
+    // before its first page said ready, put another page there, and it may
+    // name any path, the frame's own app's included. It is handed nothing. A
+    // path other than the one its frame was made for is loaded in a new frame,
+    // as an honest page's redirect needs; one naming the frame's own path, or
+    // the third such page in a row, is left as it is, since loading it again
+    // would arrive at the same page.
+    var unproven = 0;
+    function frameUnproven(frame, data) {
+        var reported = typeof data.path === 'string' ? sameOriginTarget(stripShell(data.path)) : null;
+        var made = sameOriginTarget(stripShell(frame.getAttribute('src') || ''));
+        if (!reported || !made || reported.path === made.path || unproven >= 2) {
+            try { console.warn('[shell] a page the shell did not load said ready'); } catch (e) {}
+            return;
+        }
+        unproven++;
+        frameStray(data);
     }
 
     // A second 'ready' from one frame is a page the shell did not load, and so
@@ -2492,6 +2536,17 @@
         if (!data || typeof data !== 'object' || !data.type) return;
 
         switch (data.type) {
+            case 'frame':
+                // The page's own channel (iframe-shim.js), offered with the
+                // secret from its address: only the page the shell asked for
+                // has it. One that offers none, or another secret, has none.
+                var offered = frameState(iframe);
+                if (offered.channel) offered.channel.close();
+                var given = event.ports && event.ports[0];
+                offered.channel = given && typeof data.secret === 'string' && data.secret === FRAME_SECRET ? given : null;
+                if (given && !offered.channel) given.close();
+                break;
+
             case 'leaving':
                 // The page is going (pagehide): end its requests before the
                 // next page in this window can hear their answers.
@@ -2528,6 +2583,12 @@
                     frameStray(data);
                     break;
                 }
+                var channel = state.channel;
+                if (!channel) {
+                    frameUnproven(asker, data);
+                    break;
+                }
+                unproven = 0;
                 state.answered = true;
                 // An unstamped frame is answered with nothing.
                 if (appName === null) break;
@@ -2578,7 +2639,7 @@
                         // banner may ask (a.user.restore(), under its grant).
                     };
                     if (currentColorTheme) initMsg.colorTheme = currentColorTheme;
-                    postInit(initMsg);
+                    postInit(initMsg, channel);
                     scheduleTokenRefresh(appName);
                     completeTransition();
                 }).catch(function() {
@@ -2605,7 +2666,7 @@
                         language: currentLanguage || null
                     };
                     if (currentColorTheme) initMsg.colorTheme = currentColorTheme;
-                    postInit(initMsg);
+                    postInit(initMsg, channel);
                     completeTransition();
                 });
                 break;

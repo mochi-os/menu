@@ -5,6 +5,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { frameShim, offerChannel } from './test/frame-shim'
 
 // Same approach as shell-webauthn.test.ts: public/shell.js runs in the top
 // window, outside the React tree and outside the bundler, so it is loaded as
@@ -126,6 +127,7 @@ function boot(
 }
 
 afterEach(() => {
+  frameShim.enabled = true
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
   window.history.replaceState({}, '', '/')
@@ -701,6 +703,8 @@ describe('shell token: a response from before a navigation is dead on arrival', 
     await shell.settle()
     tokens.take('settings').reject(new Error('session expired'))
     await shell.settle() // iframe swapped anyway; the refresh must now belong to settings
+    // The settings page loads, and its shim offers its channel.
+    offerChannel(document.getElementById('app-frame') as HTMLIFrameElement)
 
     // Ten minutes later the surviving timer fires. Unfixed, this was still
     // feeds' timer: it minted a FEEDS token for the settings iframe.
@@ -1802,6 +1806,138 @@ describe('shell: a frame that navigates itself gets nothing', () => {
 // whose page then minted again: two round trips in series. Each frame now
 // mints for the app it was made for as it is made, and its 'ready' is
 // answered with that mint.
+// A frame's first page is handed its app's token only as the page the shell
+// asked for: one whose address carries the shell's secret, which its shim
+// offers back with the page's own channel (iframe-shim.js). A redirect, or the
+// frame navigating before its first page said ready, can put another page of
+// this server there, and that page may name any path.
+describe('shell token: only to the page the shell asked for', () => {
+  afterEach(() => vi.useRealTimers())
+  const current = () =>
+    document.getElementById('app-frame') as HTMLIFrameElement
+  const sendFrom = (
+    frame: HTMLIFrameElement,
+    data: Record<string, unknown>
+  ) => {
+    const event = new MessageEvent('message', { data })
+    Object.defineProperty(event, 'source', { value: frame.contentWindow })
+    window.dispatchEvent(event)
+  }
+  const ofType = (messages: unknown[], type: string) =>
+    (messages as Record<string, unknown>[]).filter((m) => m.type === type)
+
+  it('puts the secret in the frame’s address, and keeps it from the address bar', async () => {
+    const shell = boot()
+    const address = new URL(shell.iframe.src)
+    expect(address.searchParams.get('_shell')).toBe('1')
+    expect(address.searchParams.get('_frame')).toMatch(/^[0-9a-f]{32}$/)
+
+    shell.send({
+      type: 'navigate',
+      path: '/feeds/x?_shell=1&_frame=' + address.searchParams.get('_frame'),
+    })
+    await shell.settle()
+    expect(shell.path()).toBe('/feeds/x')
+  })
+
+  it('answers the first ready on the page’s own channel, not the frame’s window', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    const heard: unknown[] = []
+    offerChannel(shell.iframe, { heard: (message) => heard.push(message) })
+    shell.send({ type: 'ready' })
+    await shell.settle()
+
+    // THE POINT: the token goes where only this page hears it.
+    expect(ofType(heard, 'init')).toMatchObject([{ token: 'app-token' }])
+    expect(ofType(shell.posted, 'init')).toEqual([])
+  })
+
+  it.each([
+    ['offers no channel', undefined],
+    ['offers another secret', 'not-the-secret'],
+    ['offers no secret', null],
+  ] as const)(
+    'hands nothing to a first page that %s',
+    async (_name, secret) => {
+      frameShim.enabled = false
+      const shell = boot()
+      const heard: unknown[] = []
+      if (secret !== undefined) {
+        offerChannel(shell.iframe, {
+          secret,
+          heard: (message) => heard.push(message),
+        })
+      }
+      shell.send({ type: 'ready', path: HOME })
+      await shell.settle()
+
+      expect(ofType(heard, 'init')).toEqual([])
+      expect(ofType(shell.posted, 'init')).toEqual([])
+      // Naming the very path its frame was made for, it is left as it is:
+      // loading that again arrives at the same page.
+      expect(current()).toBe(shell.iframe)
+    }
+  )
+
+  it('loads the path a redirected page names in a new frame, at most twice', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    // A redirect put another page in the frame; it names its own path.
+    shell.send({ type: 'ready', path: '/feeds/other' })
+    await shell.settle()
+    const second = current()
+    expect(second).not.toBe(shell.iframe)
+    expect(new URL(second.src).pathname).toBe('/feeds/other')
+
+    // That one redirects too, and so does the next.
+    sendFrom(second, { type: 'ready', path: '/feeds/third' })
+    await shell.settle()
+    const third = current()
+    expect(third).not.toBe(second)
+    sendFrom(third, { type: 'ready', path: '/feeds/fourth' })
+    await shell.settle()
+    // THE POINT: a page that keeps arriving is not loaded again for ever.
+    expect(current()).toBe(third)
+  })
+
+  it('sends the token refresh on the page’s own channel', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    frameShim.enabled = false
+    const shell = boot()
+    const heard: unknown[] = []
+    offerChannel(shell.iframe, { heard: (message) => heard.push(message) })
+    shell.send({ type: 'ready' })
+    await shell.settle()
+
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000)
+    await shell.settle()
+    // THE POINT: the frame's window reaches whichever page it holds now;
+    // the channel went with the page that offered it.
+    expect(ofType(heard, 'token-refresh')).toHaveLength(1)
+    expect(ofType(shell.posted, 'token-refresh')).toEqual([])
+  })
+
+  it('sends no token refresh once the page that offered the channel has gone', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    frameShim.enabled = false
+    const shell = boot()
+    const heard: unknown[] = []
+    offerChannel(shell.iframe, { heard: (message) => heard.push(message) })
+    shell.send({ type: 'ready' })
+    await shell.settle()
+
+    // Its own first load, then the frame's next page: 'leaving' lost, as
+    // Chrome loses it.
+    shell.iframe.dispatchEvent(new Event('load'))
+    shell.iframe.dispatchEvent(new Event('load'))
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000)
+    await shell.settle()
+    expect(ofType(heard, 'token-refresh')).toEqual([])
+    expect(ofType(shell.posted, 'token-refresh')).toEqual([])
+  })
+})
+
 describe('shell token: minted as the frame is made', () => {
   const current = () =>
     document.getElementById('app-frame') as HTMLIFrameElement

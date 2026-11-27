@@ -6,6 +6,27 @@
 // Mochi iframe shim, injected into app HTML in sandboxed iframes: in-memory
 // stand-ins for cookies, localStorage and sessionStorage so libraries do not
 // throw. Runs before any app code; keep it compact.
+
+// The page's own channel to the shell, offered with the secret the shell put
+// in the address it asked for (_frame): the shell sends this page its token
+// on it alone (shell.js, 'frame'), and a page the frame holds after it has no
+// way into it. What comes on it is heard as the shell's own messages.
+(function () {
+  try {
+    var address = new URL(location.href);
+    var secret = address.searchParams.get('_frame');
+    if (!secret || window.parent === window) return;
+    var origin = address.origin;
+    var channel = new MessageChannel();
+    channel.port1.onmessage = function (event) {
+      var data = event.data;
+      if (!data || typeof data !== 'object') return;
+      window.dispatchEvent(new MessageEvent('message', { data: data, origin: origin, source: window.parent }));
+    };
+    window.parent.postMessage({ type: 'frame', secret: secret }, origin, [channel.port2]);
+  } catch (e) {}
+})();
+
 (function () {
   var p = function () { this._d = {}; };
   p.prototype = {

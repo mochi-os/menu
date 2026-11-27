@@ -5,6 +5,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, it, expect, vi, afterEach } from 'vitest'
+import { frameShim } from './test/frame-shim'
 
 // public/shell.js runs in the top-level shell window, outside the React tree
 // and outside the bundler, so it is loaded as source and evaluated against a
@@ -129,6 +130,7 @@ function boot(
 }
 
 afterEach(() => {
+  frameShim.enabled = true
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
   document.documentElement.removeAttribute('style')

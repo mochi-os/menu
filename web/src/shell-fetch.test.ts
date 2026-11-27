@@ -5,6 +5,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, it, expect, vi, afterEach } from 'vitest'
+import { frameShim } from './test/frame-shim'
 
 // The fetch bridge: the shell makes an app frame's requests, from the server's
 // own origin, so they need no CORS preflight. Loaded as source, as in
@@ -85,6 +86,7 @@ function boot(respond?: (call: Call) => Promise<unknown>, path = '/feeds/') {
 }
 
 afterEach(() => {
+  frameShim.enabled = true
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
   window.history.replaceState({}, '', '/')
