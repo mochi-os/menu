@@ -1901,6 +1901,104 @@ describe('shell token: only to the page the shell asked for', () => {
     expect(current()).toBe(third)
   })
 
+  it('gives each frame a secret of its own, which opens no other frame', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    const first = new URL(shell.iframe.src).searchParams.get('_frame')
+    shell.send({ type: 'navigate-external', url: '/settings/' })
+    await shell.settle()
+    const settings = current()
+    expect(settings).not.toBe(shell.iframe)
+    expect(new URL(settings.src).searchParams.get('_frame')).not.toBe(first)
+
+    // A page in the settings frame offers the feeds frame's secret, as a page
+    // of an app opened earlier in this shell could.
+    const heard: unknown[] = []
+    offerChannel(settings, {
+      secret: first,
+      heard: (message) => heard.push(message),
+    })
+    sendFrom(settings, { type: 'ready', path: '/settings/' })
+    await shell.settle()
+    // THE POINT: a secret is good for its own frame and no other.
+    expect(ofType(heard, 'init')).toEqual([])
+  })
+
+  it('takes no other channel once the frame’s page is answered', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    frameShim.enabled = false
+    const shell = boot()
+    const answered: unknown[] = []
+    offerChannel(shell.iframe, { heard: (message) => answered.push(message) })
+    shell.send({ type: 'ready' })
+    await shell.settle()
+    expect(ofType(answered, 'init')).toHaveLength(1)
+
+    // A page the frame holds after it offers a channel with the secret.
+    const later: unknown[] = []
+    offerChannel(shell.iframe, { heard: (message) => later.push(message) })
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000)
+    await shell.settle()
+    // THE POINT: the refresh goes on the channel of the page it answered.
+    expect(ofType(later, 'token-refresh')).toEqual([])
+    expect(ofType(answered, 'token-refresh')).toHaveLength(1)
+  })
+
+  it('loads a redirected first page where it says it is during a cross-app navigation, replacing the top entry', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    shell.send({ type: 'navigate-external', url: '/settings' })
+    await shell.settle()
+    const settings = current()
+    const depth = history.length
+    // The server answered /settings with a redirect to /settings/, which
+    // lost the frame's secret.
+    sendFrom(settings, { type: 'ready', path: '/settings/' })
+    await shell.settle()
+
+    const again = current()
+    expect(again).not.toBe(settings)
+    expect(new URL(again.src).pathname).toBe('/settings/')
+    expect(shell.path()).toBe('/settings/')
+    // THE POINT: back from here does not return to the address that
+    // redirects, which would only redirect again.
+    expect(history.length).toBe(depth)
+
+    // The page asked for there is answered.
+    const heard: unknown[] = []
+    offerChannel(again, { heard: (message) => heard.push(message) })
+    sendFrom(again, { type: 'ready', path: '/settings/' })
+    await shell.settle()
+    expect(ofType(heard, 'init')).toHaveLength(1)
+  })
+
+  it('counts such frames by navigation, not for the whole shell page', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    // Two in a row, charging a count a later page should not inherit.
+    shell.send({ type: 'ready', path: '/feeds/a' })
+    await shell.settle()
+    sendFrom(current(), { type: 'ready', path: '/feeds/b' })
+    await shell.settle()
+
+    // A fresh navigation, whose page is redirected once.
+    sendFrom(current(), { type: 'navigate-external', url: '/settings' })
+    await shell.settle()
+    const settings = current()
+    sendFrom(settings, { type: 'ready', path: '/settings/' })
+    await shell.settle()
+    // THE POINT: it is loaded where it says it is all the same.
+    expect(current()).not.toBe(settings)
+    expect(new URL(current().src).pathname).toBe('/settings/')
+  })
+
+  it('keeps an encoded spelling of the markers from the address bar', async () => {
+    const shell = boot()
+    shell.send({ type: 'navigate', path: '/feeds/x?a=1&%5Fframe=1&_sh%65ll=1' })
+    await shell.settle()
+    expect(shell.path()).toBe('/feeds/x?a=1')
+  })
+
   it('sends the token refresh on the page’s own channel', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     frameShim.enabled = false

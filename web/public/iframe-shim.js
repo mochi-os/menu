@@ -14,7 +14,8 @@
 (function () {
   try {
     var address = new URL(location.href);
-    var secret = address.searchParams.get('_frame');
+    // The last: the shell puts its own after whatever the address held.
+    var secret = address.searchParams.getAll('_frame').pop();
     if (!secret || window.parent === window) return;
     var origin = address.origin;
     var channel = new MessageChannel();

@@ -64,6 +64,12 @@ describe('iframe shim: the page’s own channel to the shell', () => {
     opened.push(...offers[0].ports)
   })
 
+  it('offers the shell’s own secret where the address held another before it', () => {
+    const { offers } = framed('/feeds/?%5Fframe=1&_shell=1&_frame=abc123')
+    expect(offers[0].message).toEqual({ type: 'frame', secret: 'abc123' })
+    opened.push(...offers[0].ports)
+  })
+
   it('hears what the shell sends on it as the shell’s own message', async () => {
     const { parent, offers } = framed('/feeds/?_shell=1&_frame=abc123')
     const port = offers[0].ports[0]

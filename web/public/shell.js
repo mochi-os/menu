@@ -79,17 +79,21 @@
     // cache, rather than from the network on every page view. A shell older
     // than the bridge names no frame, and the page loads its code itself.
     var FRAME_NAME = 'mochi:bridge';
-    // The secret every frame's address carries (_frame, shellSrc), which the
+    // The secret each frame's address carries (_frame, shellSrc), which the
     // page the shell asked for offers back with its own channel (iframe-shim.js,
     // 'frame'): a page a redirect or the frame's own navigation put there has
-    // an address without it. One per shell page, so a frame's address repeats
-    // within it and the browser keeps the page it loaded.
-    var FRAME_SECRET = (function() {
+    // an address without it. One for each frame, never shared: a page of any
+    // app this shell has loaded holds its own frame's, which opens no other.
+    var frameSecrets = new WeakMap();
+    function frameSecret() {
         var bytes = crypto.getRandomValues(new Uint8Array(16));
         var text = '';
         for (var i = 0; i < bytes.length; i++) text += (bytes[i] + 256).toString(16).slice(1);
         return text;
-    })();
+    }
+    // How many frames in a row have been made for pages that came without
+    // their frame's secret (frameUnproven), this one included.
+    var frameTries = new WeakMap();
     // The value of the root app's frame's second stamp (stampFrame). Set
     // here, before the first frame is made and stamped.
     var ROOT_STAMP = 'true';
@@ -97,7 +101,8 @@
     // Create the initial iframe — derive src from current URL. shellSrc also
     // sheds any _shell a polluted bookmark or stale address bar carries.
     var initialPath = framePath(window.location.pathname + window.location.search + window.location.hash);
-    var initialSrc = shellSrc(initialPath);
+    var initialSecret = frameSecret();
+    var initialSrc = shellSrc(initialPath, initialSecret);
     var container = document.getElementById('app-container');
     var iframe = document.createElement('iframe');
     iframe.id = 'app-frame';
@@ -108,6 +113,7 @@
     // frame is replaced.
     stampFrame(iframe, initialPath);
     iframe.name = FRAME_NAME;
+    frameSecrets.set(iframe, initialSecret);
     iframe.src = initialSrc;
     watchFrame(iframe);
     container.appendChild(iframe);
@@ -378,16 +384,26 @@
     // such as _shell=%5B1%2C1%5D: the markers are shell-private and must not
     // reach the address bar or be tagged twice.
     function stripShell(url) {
-        return url.replace(/[?&]_(?:shell|frame)=[^&#]*/g, function(match) {
-            return match.charAt(0) === '?' ? '?' : '';
-        }).replace(/\?&/, '?').replace(/\?(#|$)/, '$1');
+        var cut = url.indexOf('#');
+        var hash = cut >= 0 ? url.slice(cut) : '';
+        var rest = cut >= 0 ? url.slice(0, cut) : url;
+        var start = rest.indexOf('?');
+        if (start < 0) return url;
+        // By name as the server and the page's shim read it, so an encoded
+        // spelling (%5Fframe) goes too.
+        var kept = rest.slice(start + 1).split('&').filter(function(pair) {
+            var name = pair.split('=')[0];
+            try { name = decodeURIComponent(name.replace(/\+/g, ' ')); } catch (e) { return true; }
+            return pair !== '' && name !== '_shell' && name !== '_frame';
+        });
+        return rest.slice(0, start) + (kept.length > 0 ? '?' + kept.join('&') : '') + hash;
     }
 
     // Tag an iframe URL with _shell=1 so the server can identify it as an
     // iframe load even when the browser doesn't send Sec-Fetch-Dest. The tag
     // goes before any fragment — appended after one it becomes part of the
     // hash and the server never sees it.
-    function shellSrc(url) {
+    function shellSrc(url, secret) {
         url = stripShell(url);
         var hash = '';
         var cut = url.indexOf('#');
@@ -395,7 +411,7 @@
             hash = url.slice(cut);
             url = url.slice(0, cut);
         }
-        return url + (url.indexOf('?') >= 0 ? '&' : '?') + '_shell=1&_frame=' + FRAME_SECRET + hash;
+        return url + (url.indexOf('?') >= 0 ? '&' : '?') + '_shell=1&_frame=' + secret + hash;
     }
 
     // Whether the mounted page holds edits it has not saved, as it last said.
@@ -465,7 +481,9 @@
         next.style.visibility = 'hidden';
         stampFrame(next, newSrc);
         next.name = FRAME_NAME;
-        next.src = shellSrc(newSrc);
+        var secret = frameSecret();
+        frameSecrets.set(next, secret);
+        next.src = shellSrc(newSrc, secret);
         watchFrame(next);
         frameMint(next);
         container.insertBefore(next, staleIframe);
@@ -1130,20 +1148,29 @@
     // not the page the shell asked for: a redirect, or the frame navigating
     // before its first page said ready, put another page there, and it may
     // name any path, the frame's own app's included. It is handed nothing. A
-    // path other than the one its frame was made for is loaded in a new frame,
-    // as an honest page's redirect needs; one naming the frame's own path, or
-    // the third such page in a row, is left as it is, since loading it again
-    // would arrive at the same page.
-    var unproven = 0;
+    // path of the same app other than the one its frame was made for is
+    // loaded in a new frame, as an honest page's redirect needs, during a
+    // navigation too, with the top URL's entry replaced rather than added:
+    // back to the address asked for would only redirect again. One naming the
+    // frame's own path, or the third frame in a row made this way, is left as
+    // it is, since loading it again would arrive at the same page.
     function frameUnproven(frame, data) {
         var reported = typeof data.path === 'string' ? sameOriginTarget(stripShell(data.path)) : null;
         var made = sameOriginTarget(stripShell(frame.getAttribute('src') || ''));
-        if (!reported || !made || reported.path === made.path || unproven >= 2) {
+        var tries = frameTries.get(frame) || 0;
+        if (!reported || !made || reported.app !== made.app || reported.path === made.path || tries >= 2) {
             try { console.warn('[shell] a page the shell did not load said ready'); } catch (e) {}
             return;
         }
-        unproven++;
-        frameStray(data);
+        frameLeft(frame);
+        var here = sameOriginTarget(framePath(window.location.pathname + window.location.search + window.location.hash));
+        if (here && here.path === made.path) {
+            historyReplace(reported.path);
+            lastNavigatedPath = reported.path;
+        }
+        if (!navigating) showProgress();
+        swapIframe(reported.path);
+        frameTries.set(iframe, tries + 1);
     }
 
     // A second 'ready' from one frame is a page the shell did not load, and so
@@ -2408,8 +2435,8 @@
         // Crossing apps is the point here, but the destination must name one:
         // an empty name keys storage on a shared 'app::' prefix that every app
         // would then read, and asks for a token for no app at all.
-        if (!data.url) return;
-        var target = sameOriginTarget(data.url);
+        if (!data.url || typeof data.url !== 'string') return;
+        var target = sameOriginTarget(stripShell(data.url));
         if (!target || !target.app) return;
         var newApp = target.app;
 
@@ -2540,11 +2567,19 @@
                 // The page's own channel (iframe-shim.js), offered with the
                 // secret from its address: only the page the shell asked for
                 // has it. One that offers none, or another secret, has none.
+                // Once the frame's page is answered its channel is the one: a
+                // page the frame holds after it is a page the shell did not
+                // load, which says ready and is loaded again in a frame of
+                // its own (frameStray).
                 var offered = frameState(iframe);
-                if (offered.channel) offered.channel.close();
                 var given = event.ports && event.ports[0];
-                offered.channel = given && typeof data.secret === 'string' && data.secret === FRAME_SECRET ? given : null;
-                if (given && !offered.channel) given.close();
+                var secret = frameSecrets.get(iframe);
+                if (offered.answered || !given || !secret || data.secret !== secret) {
+                    if (given) given.close();
+                    break;
+                }
+                if (offered.channel) offered.channel.close();
+                offered.channel = given;
                 break;
 
             case 'leaving':
@@ -2588,7 +2623,6 @@
                     frameUnproven(asker, data);
                     break;
                 }
-                unproven = 0;
                 state.answered = true;
                 // An unstamped frame is answered with nothing.
                 if (appName === null) break;
