@@ -522,31 +522,29 @@ describe('usePermissionRequest', () => {
     expect(new URLSearchParams(grantCall()![1].body).get('app')).toBe('feeds')
   })
 
-  it('ignores request-permission from a frame that is not the app iframe', () => {
+  // Only the shell hands a request on (shell.js, frameRequest), and only one
+  // asked on the channel of the page it loaded; one it hands on without a
+  // way to answer is no request.
+  it('ignores a request handed on without a way to answer', () => {
     render(<TestComponent />)
     ;(
       window as unknown as { __mochi_shell?: { appId?: string } }
     ).__mochi_shell = {
       appId: 'feeds',
     }
-    const rogue = { postMessage: vi.fn() }
-
     act(() => {
       window.dispatchEvent(
-        new MessageEvent('message', {
-          data: {
-            type: 'request-permission',
-            id: 99,
-            app: 'feeds',
-            permission: 'accounts/read',
-            restricted: false,
+        new CustomEvent('mochi-frame-request', {
+          detail: {
+            data: {
+              type: 'request-permission',
+              id: 99,
+              permission: 'accounts/read',
+            },
           },
-          source: rogue as unknown as WindowProxy,
         })
       )
     })
-
-    // The source is not #app-frame, so no dialog appears.
     expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
     expect(nameCall()).toBeUndefined()
   })

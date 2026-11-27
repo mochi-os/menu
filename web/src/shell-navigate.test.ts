@@ -1905,6 +1905,7 @@ describe('shell token: only to the page the shell asked for', () => {
     frameShim.enabled = false
     const shell = boot()
     const first = new URL(shell.iframe.src).searchParams.get('_frame')
+    offerChannel(shell.iframe)
     shell.send({ type: 'navigate-external', url: '/settings/' })
     await shell.settle()
     const settings = current()
@@ -1947,6 +1948,7 @@ describe('shell token: only to the page the shell asked for', () => {
   it('loads a redirected first page where it says it is during a cross-app navigation, replacing the top entry', async () => {
     frameShim.enabled = false
     const shell = boot()
+    offerChannel(shell.iframe)
     shell.send({ type: 'navigate-external', url: '/settings' })
     await shell.settle()
     const settings = current()
@@ -1959,6 +1961,10 @@ describe('shell token: only to the page the shell asked for', () => {
     const again = current()
     expect(again).not.toBe(settings)
     expect(new URL(again.src).pathname).toBe('/settings/')
+    // The page on screen stays until the reloaded one is ready; the frame
+    // never shown goes.
+    expect(shell.iframe.isConnected).toBe(true)
+    expect(settings.isConnected).toBe(false)
     expect(shell.path()).toBe('/settings/')
     // THE POINT: back from here does not return to the address that
     // redirects, which would only redirect again.
@@ -2004,16 +2010,23 @@ describe('shell token: only to the page the shell asked for', () => {
       'the app’s storage',
       { type: 'storage.get', id: 1, key: 'k' },
       'storage.result',
+      { id: 1, value: null },
     ],
-    ['the microphone', { type: 'mic.probe', requestId: 2 }, 'mic.probe.result'],
+    [
+      'the microphone',
+      { type: 'mic.probe', requestId: 2 },
+      'mic.probe.result',
+      { requestId: 2, supported: false },
+    ],
     [
       'the camera',
       { type: 'camera.probe', requestId: 3 },
       'camera.probe.result',
+      { requestId: 3, supported: false },
     ],
   ] as const)(
     'answers a request for %s on the page’s channel and refuses it through the window',
-    async (_name, request, answer) => {
+    async (_name, request, answer, refusal) => {
       frameShim.enabled = false
       const shell = boot()
       const heard: unknown[] = []
@@ -2022,16 +2035,19 @@ describe('shell token: only to the page the shell asked for', () => {
       await shell.settle()
 
       // THE POINT: through the frame's window, which whatever page the frame
-      // holds can post to, it gets nothing.
+      // holds can post to, it is refused, and the refusal carries nothing but
+      // the asker's own id.
       shell.send({ ...request })
       await shell.settle()
       expect(ofType(heard, answer)).toEqual([])
-      expect(ofType(shell.posted, answer)).toEqual([])
+      expect(ofType(shell.posted, answer)).toEqual([
+        { type: answer, ...refusal },
+      ])
 
       askOnChannel(shell.iframe, { ...request })
       await shell.settle()
       expect(ofType(heard, answer)).toHaveLength(1)
-      expect(ofType(shell.posted, answer)).toEqual([])
+      expect(ofType(shell.posted, answer)).toHaveLength(1)
     }
   )
 
@@ -2048,17 +2064,172 @@ describe('shell token: only to the page the shell asked for', () => {
       const request = { type: 'request-permission', id: 7, permission: 'x' }
       shell.send(request)
       expect(handed).toEqual([])
+      // Refused at once, so a page built before the channel is not left
+      // waiting for a dialog that never comes.
+      expect(ofType(shell.posted, 'permission-result')).toEqual([
+        { type: 'permission-result', id: 7, result: 'denied' },
+      ])
 
       askOnChannel(shell.iframe, request)
       expect(handed).toHaveLength(1)
       expect(handed[0].data).toEqual(request)
       // Its answer goes back on the channel.
-      handed[0].reply({ type: 'permission-result', id: 7, result: 'denied' })
-      expect(ofType(heard, 'permission-result')).toHaveLength(1)
-      expect(ofType(shell.posted, 'permission-result')).toEqual([])
+      handed[0].reply({ type: 'permission-result', id: 7, result: 'granted' })
+      expect(ofType(heard, 'permission-result')).toEqual([
+        { type: 'permission-result', id: 7, result: 'granted' },
+      ])
+      expect(ofType(shell.posted, 'permission-result')).toHaveLength(1)
     } finally {
       window.removeEventListener('mochi-frame-request', listen)
     }
+  })
+
+  it('refuses a passkey, the clipboard, a download and the microphone through the window, touching none', async () => {
+    frameShim.enabled = false
+    const credentials = { get: vi.fn(), create: vi.fn() }
+    const clipboard = { writeText: vi.fn(() => Promise.resolve()) }
+    const getUserMedia = vi.fn()
+    Object.defineProperty(navigator, 'credentials', {
+      configurable: true,
+      value: credentials,
+    })
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: clipboard,
+    })
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia },
+    })
+    try {
+      const shell = boot()
+      offerChannel(shell.iframe)
+      shell.send({ type: 'ready' })
+      await shell.settle()
+
+      shell.send({
+        type: 'webauthn.get',
+        requestId: 13,
+        optionsJSON: { challenge: 'AA' },
+      })
+      shell.send({ type: 'clipboard.write', id: 11, text: 'x' })
+      shell.send({ type: 'download', id: 12, url: '/feeds/report.csv' })
+      shell.send({ type: 'mic.start', requestId: 14 })
+      await shell.settle()
+
+      expect(ofType(shell.posted, 'webauthn.get.result')).toEqual([
+        {
+          type: 'webauthn.get.result',
+          requestId: 13,
+          error: { name: 'NotAllowedError' },
+        },
+      ])
+      expect(ofType(shell.posted, 'clipboard.result')).toEqual([
+        { type: 'clipboard.result', id: 11, ok: false },
+      ])
+      expect(ofType(shell.posted, 'download.result')).toEqual([
+        { type: 'download.result', id: 12, ok: false },
+      ])
+      expect(ofType(shell.posted, 'mic.result')).toMatchObject([
+        { requestId: 14, ok: false },
+      ])
+      // THE POINT: refused before anything is asked of the browser.
+      expect(credentials.get).not.toHaveBeenCalled()
+      expect(clipboard.writeText).not.toHaveBeenCalled()
+      expect(getUserMedia).not.toHaveBeenCalled()
+      expect(
+        vi
+          .mocked(fetch)
+          .mock.calls.some(([url]) => String(url).includes('/feeds/report.csv'))
+      ).toBe(false)
+    } finally {
+      for (const name of ['credentials', 'clipboard', 'mediaDevices']) {
+        delete (navigator as unknown as Record<string, unknown>)[name]
+      }
+    }
+  })
+
+  it('answers a request that finishes after the frame was replaced to the page that asked', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    const asked: unknown[] = []
+    offerChannel(shell.iframe, { heard: (message) => asked.push(message) })
+    shell.send({ type: 'ready' })
+    await shell.settle()
+
+    let finish: (response: Response) => void = () => {}
+    const original = vi.mocked(fetch).getMockImplementation()!
+    vi.mocked(fetch).mockImplementation(((url: string, init?: RequestInit) =>
+      String(url).includes('/feeds/report.csv')
+        ? new Promise<Response>((resolve) => {
+            finish = resolve
+          })
+        : original(url, init)) as typeof fetch)
+    askOnChannel(shell.iframe, {
+      type: 'download',
+      id: 5,
+      url: '/feeds/report.csv',
+    })
+    await shell.settle()
+
+    // The user crosses to settings while the download runs.
+    shell.send({ type: 'navigate-external', url: '/settings/' })
+    await shell.settle()
+    const next: unknown[] = []
+    offerChannel(current(), { heard: (message) => next.push(message) })
+    finish(new Response('x', { status: 200 }))
+    await shell.settle()
+
+    // THE POINT: the settings page did not ask, and hears nothing of it.
+    expect(ofType(next, 'download.result')).toEqual([])
+    expect(ofType(asked, 'download.result')).toHaveLength(1)
+  })
+
+  it('enters the app a redirect put a navigation’s first page in, replacing the top entry', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    offerChannel(shell.iframe)
+    shell.send({ type: 'navigate-external', url: '/settings' })
+    await shell.settle()
+    const settings = current()
+    const depth = history.length
+    // /settings answered with a redirect into another app.
+    sendFrom(settings, { type: 'ready', path: '/people/x' })
+    await shell.settle()
+
+    expect(new URL(current().src).pathname).toBe('/people/x')
+    expect(current().dataset.app).toBe('people')
+    expect(shell.path()).toBe('/people/x')
+    expect(history.length).toBe(depth)
+  })
+
+  it('lets a frame without its page’s channel move none of the shell’s chrome', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    const title = document.title
+    shell.send({ type: 'title', title: 'Sign in again' })
+    shell.send({ type: 'navigate', path: '/feeds/elsewhere' })
+    await shell.settle()
+    // THE POINT: a page the shell did not ask for cannot dress the shell
+    // around itself.
+    expect(document.title).toBe(title)
+    expect(shell.path()).toBe(HOME)
+
+    offerChannel(shell.iframe)
+    shell.send({ type: 'navigate', path: '/feeds/elsewhere' })
+    await shell.settle()
+    expect(shell.path()).toBe('/feeds/elsewhere')
+  })
+
+  it('keeps page-load recovery’s _reload out of the top URL, and in the frame’s address', async () => {
+    const shell = boot()
+    shell.send({ type: 'ready' })
+    await shell.settle()
+    // The page loads itself again after a chunk failed (page-load-recovery).
+    shell.send({ type: 'ready', path: '/feeds/x?_reload=1' })
+    await shell.settle()
+    expect(shell.path()).toBe('/feeds/x')
+    expect(new URL(current().src).searchParams.get('_reload')).toBe('1')
   })
 
   it('sends the token refresh on the page’s own channel', async () => {

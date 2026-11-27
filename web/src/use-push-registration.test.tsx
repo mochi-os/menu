@@ -94,26 +94,22 @@ function send(data: unknown) {
 }
 
 describe('usePushRegistration source guard', () => {
-  it('ignores push-subscribe from a window that is not the app iframe', async () => {
+  // Only the shell hands a request on (shell.js, frameRequest), and only one
+  // asked on the channel of the page it loaded; one it hands on without a
+  // way to answer is no request.
+  it('ignores push-subscribe handed on without a way to answer', async () => {
     const requestPermission = vi
       .spyOn(push, 'requestPermission')
       .mockResolvedValue('granted')
     render(<Harness />)
-
-    // A stale popup / nested frame the app opened, not #app-frame.
-    const rogue = { postMessage: vi.fn() }
     window.dispatchEvent(
-      new MessageEvent('message', {
-        data: { type: 'push-subscribe', id: 1 },
-        source: rogue as unknown as WindowProxy,
+      new CustomEvent('mochi-frame-request', {
+        detail: { data: { type: 'push-subscribe', id: 1 } },
       })
     )
-
-    // Give any (incorrectly-scheduled) async handler a tick to run.
     await Promise.resolve()
     await Promise.resolve()
     expect(requestPermission).not.toHaveBeenCalled()
-    expect(rogue.postMessage).not.toHaveBeenCalled()
   })
 
   it('ignores push-subscribe the app iframe posts to the window, off its channel', async () => {
