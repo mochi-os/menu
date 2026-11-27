@@ -8,6 +8,7 @@ import { useAuthStore } from '@mochi/web'
 import { render, screen, waitFor, act, fireEvent } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { frameShim } from './test/frame-shim'
 import { usePermissionRequest } from './use-permission-request'
 
 // <Trans> needs an active i18n; an empty catalog renders the source message.
@@ -874,6 +875,25 @@ describe('usePermissionRequest survives a dialog that fails to render', () => {
 // the standard one is Deny beside Allow, putting Allow under the right half of
 // where Close was.
 describe('usePermissionRequest refuses a request it should not show', () => {
+  afterEach(() => {
+    frameShim.enabled = true
+  })
+
+  it('shows no dialog for a request the app iframe posts to the window, off its channel', () => {
+    frameShim.enabled = false
+    render(<TestComponent />)
+    sendPermissionRequest({
+      id: 5,
+      app: 'feeds',
+      permission: 'accounts/read',
+      restricted: false,
+    })
+    // THE POINT: a page the frame holds that the shell did not ask for has
+    // no channel, and the window carries no grant request.
+    expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
+    expect(nameCall()).toBeUndefined()
+  })
+
   it('ignores a second request while one is on screen, and answers it denied', async () => {
     render(<TestComponent />)
 

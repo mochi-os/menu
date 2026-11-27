@@ -90,6 +90,26 @@ describe('iframe shim: the page’s own channel to the shell', () => {
     }
   })
 
+  it('lets the page ask on it, and nowhere else', async () => {
+    framed('/feeds/?_shell=1&_frame=abc123')
+    const offer = (window as unknown as { __mochi_send?: unknown })
+      .__mochi_send as (message: unknown) => void
+    expect(typeof offer).toBe('function')
+  })
+
+  it('carries what the page asks to the shell’s end of its channel', async () => {
+    const { offers } = framed('/feeds/?_shell=1&_frame=abc123')
+    const shellEnd = offers[0].ports[0]
+    opened.push(shellEnd)
+    const asked: unknown[] = []
+    shellEnd.onmessage = (event) => asked.push(event.data)
+    const send = (window as unknown as { __mochi_send: (m: unknown) => void })
+      .__mochi_send
+    send({ type: 'storage.get', id: 1, key: 'k' })
+    await vi.waitFor(() => expect(asked).toHaveLength(1))
+    expect(asked[0]).toEqual({ type: 'storage.get', id: 1, key: 'k' })
+  })
+
   it.each([
     ['a page whose address has no secret', '/feeds/?_shell=1'],
     ['a page reached by a redirect', '/other/page'],

@@ -29,7 +29,7 @@ interface PendingRequest {
   // hostile app caused the failure.
   sequence: number
   // Set for the normal iframe-driven request: where the result is posted back.
-  source?: WindowProxy
+  reply?: (message: unknown) => void
   // Set for a shell-driven request (e.g. the microphone gate in shell.js): the
   // result is returned via a same-window CustomEvent keyed by this id instead.
   shellEventId?: string
@@ -130,23 +130,22 @@ export function usePermissionRequest() {
   }, [])
 
   useEffect(() => {
-    function handleMessage(event: MessageEvent) {
-      const data = event.data
+    // Asked on the channel of the page the shell loaded in the app frame, and
+    // nowhere else (shell.js, frameRequest): a page the frame holds that the
+    // shell did not ask for cannot reach it, so cannot put a consent dialog
+    // in front of the user as the frame's app.
+    function handleMessage(event: Event) {
+      const detail = (event as CustomEvent).detail as
+        { data?: unknown; reply?: (message: unknown) => void } | undefined
+      const data = detail?.data as Record<string, unknown> | undefined
+      const reply = detail?.reply
       if (
         !data ||
         typeof data !== 'object' ||
-        data.type !== 'request-permission'
+        data.type !== 'request-permission' ||
+        typeof reply !== 'function'
       )
         return
-
-      // Only the loaded app iframe may drive the consent dialog — reject
-      // messages from nested or sibling frames.
-      const appFrame = document.getElementById(
-        'app-frame'
-      ) as HTMLIFrameElement | null
-      if (!appFrame || event.source !== appFrame.contentWindow) return
-      const source = event.source as WindowProxy | null
-      if (!source) return
 
       // The app being granted comes from the shell's own server-resolved app id,
       // never the self-asserted data.app: an app must not be able to name a
@@ -161,10 +160,7 @@ export function usePermissionRequest() {
       if (!request) return
 
       if (!admit(appId)) {
-        source.postMessage(
-          { type: 'permission-result', id: request.id, result: 'denied' },
-          '*'
-        )
+        reply({ type: 'permission-result', id: request.id, result: 'denied' })
         return
       }
 
@@ -174,13 +170,14 @@ export function usePermissionRequest() {
         id: request.id,
         app: appId,
         permission: request.permission,
-        source,
+        reply,
         sequence: sequence.current,
       })
     }
 
-    window.addEventListener('message', handleMessage)
-    return () => window.removeEventListener('message', handleMessage)
+    window.addEventListener('mochi-frame-request', handleMessage)
+    return () =>
+      window.removeEventListener('mochi-frame-request', handleMessage)
   }, [admit])
 
   // Shell-driven consent (microphone bridge): only trusted shell code can fire
@@ -246,11 +243,8 @@ export function usePermissionRequest() {
             detail: { id: pending.shellEventId, result },
           })
         )
-      } else if (pending.source) {
-        pending.source.postMessage(
-          { type: 'permission-result', id: pending.id, result },
-          '*'
-        )
+      } else if (pending.reply) {
+        pending.reply({ type: 'permission-result', id: pending.id, result })
       }
       active.current = false
       closed.current = Date.now()

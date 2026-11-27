@@ -5,6 +5,7 @@
 import { push } from '@mochi/web'
 import { render, waitFor } from '@testing-library/react'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { frameShim } from './test/frame-shim'
 import { usePushRegistration } from './use-push-registration'
 
 // The hook only installs a window 'message' listener; render it bare.
@@ -78,6 +79,7 @@ function setServiceWorker(registration: unknown) {
 }
 
 afterEach(() => {
+  frameShim.enabled = true
   appFrame.remove()
   delete (window as { __mochi_shell?: unknown }).__mochi_shell
   vi.unstubAllGlobals()
@@ -112,6 +114,21 @@ describe('usePushRegistration source guard', () => {
     await Promise.resolve()
     expect(requestPermission).not.toHaveBeenCalled()
     expect(rogue.postMessage).not.toHaveBeenCalled()
+  })
+
+  it('ignores push-subscribe the app iframe posts to the window, off its channel', async () => {
+    frameShim.enabled = false
+    const requestPermission = vi
+      .spyOn(push, 'requestPermission')
+      .mockResolvedValue('granted')
+    render(<Harness />)
+    const post = send({ type: 'push-subscribe', id: 1 })
+    await Promise.resolve()
+    await Promise.resolve()
+    // THE POINT: a page the frame holds that the shell did not ask for has
+    // no channel, and the window carries no push request.
+    expect(requestPermission).not.toHaveBeenCalled()
+    expect(post).not.toHaveBeenCalled()
   })
 
   it('processes push-subscribe from the app iframe', async () => {

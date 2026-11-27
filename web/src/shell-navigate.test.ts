@@ -5,7 +5,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { frameShim, offerChannel } from './test/frame-shim'
+import { askOnChannel, frameShim, offerChannel } from './test/frame-shim'
 
 // Same approach as shell-webauthn.test.ts: public/shell.js runs in the top
 // window, outside the React tree and outside the bundler, so it is loaded as
@@ -1997,6 +1997,68 @@ describe('shell token: only to the page the shell asked for', () => {
     shell.send({ type: 'navigate', path: '/feeds/x?a=1&%5Fframe=1&_sh%65ll=1' })
     await shell.settle()
     expect(shell.path()).toBe('/feeds/x?a=1')
+  })
+
+  it.each([
+    [
+      'the app’s storage',
+      { type: 'storage.get', id: 1, key: 'k' },
+      'storage.result',
+    ],
+    ['the microphone', { type: 'mic.probe', requestId: 2 }, 'mic.probe.result'],
+    [
+      'the camera',
+      { type: 'camera.probe', requestId: 3 },
+      'camera.probe.result',
+    ],
+  ] as const)(
+    'answers a request for %s on the page’s channel and refuses it through the window',
+    async (_name, request, answer) => {
+      frameShim.enabled = false
+      const shell = boot()
+      const heard: unknown[] = []
+      offerChannel(shell.iframe, { heard: (message) => heard.push(message) })
+      shell.send({ type: 'ready' })
+      await shell.settle()
+
+      // THE POINT: through the frame's window, which whatever page the frame
+      // holds can post to, it gets nothing.
+      shell.send({ ...request })
+      await shell.settle()
+      expect(ofType(heard, answer)).toEqual([])
+      expect(ofType(shell.posted, answer)).toEqual([])
+
+      askOnChannel(shell.iframe, { ...request })
+      await shell.settle()
+      expect(ofType(heard, answer)).toHaveLength(1)
+      expect(ofType(shell.posted, answer)).toEqual([])
+    }
+  )
+
+  it('hands a grant’s or push’s request on the channel to the menu app, and none through the window', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    const heard: unknown[] = []
+    offerChannel(shell.iframe, { heard: (message) => heard.push(message) })
+    const handed: Array<{ data: unknown; reply: (message: unknown) => void }> =
+      []
+    const listen = (event: Event) => handed.push((event as CustomEvent).detail)
+    window.addEventListener('mochi-frame-request', listen)
+    try {
+      const request = { type: 'request-permission', id: 7, permission: 'x' }
+      shell.send(request)
+      expect(handed).toEqual([])
+
+      askOnChannel(shell.iframe, request)
+      expect(handed).toHaveLength(1)
+      expect(handed[0].data).toEqual(request)
+      // Its answer goes back on the channel.
+      handed[0].reply({ type: 'permission-result', id: 7, result: 'denied' })
+      expect(ofType(heard, 'permission-result')).toHaveLength(1)
+      expect(ofType(shell.posted, 'permission-result')).toEqual([])
+    } finally {
+      window.removeEventListener('mochi-frame-request', listen)
+    }
   })
 
   it('sends the token refresh on the page’s own channel', async () => {

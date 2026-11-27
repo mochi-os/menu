@@ -681,6 +681,16 @@
         }
     }
 
+    // What only the page that offered the frame's channel may hear: its token,
+    // and the answers to what it asks of the app's storage, the clipboard,
+    // downloads, passkeys, the microphone and the camera (frameRequest). The
+    // frame's window reaches whatever page the frame holds now; the channel
+    // goes with the page that offered it.
+    function postToPage(msg, transfer) {
+        var channel = iframe ? frameState(iframe).channel : null;
+        if (channel) channel.postMessage(msg, transfer || []);
+    }
+
     // What the mounted frame was last told of the appearance and the colour
     // theme, by its init or by a change since; a value it already holds is
     // not sent again.
@@ -772,7 +782,7 @@
                 value = localStorage.getItem(storagePrefix + data.key);
             } catch(e) { /* ignore */ }
         }
-        postToIframe({
+        postToPage({
             type: 'storage.result',
             id: data.id,
             value: value
@@ -825,12 +835,12 @@
             && !!(activation && activation.isActive);
         if (allowed && navigator.clipboard && navigator.clipboard.writeText) {
             navigator.clipboard.writeText(data.text).then(function() {
-                postToIframe({ type: 'clipboard.result', id: id, ok: true });
+                postToPage({ type: 'clipboard.result', id: id, ok: true });
             }).catch(function() {
-                postToIframe({ type: 'clipboard.result', id: id, ok: false });
+                postToPage({ type: 'clipboard.result', id: id, ok: false });
             });
         } else {
-            postToIframe({ type: 'clipboard.result', id: id, ok: false });
+            postToPage({ type: 'clipboard.result', id: id, ok: false });
         }
     }
 
@@ -850,7 +860,7 @@
         var currentApp = iframe && iframe.dataset ? (iframe.dataset.app || '') : '';
         if (!currentApp || !url || url.origin !== window.location.origin ||
                 getAppNameFromPath(url.pathname) !== currentApp) {
-            postToIframe({ type: 'download.result', id: id, ok: false });
+            postToPage({ type: 'download.result', id: id, ok: false });
             return;
         }
         fetch(url.href, { credentials: 'same-origin' }).then(function(r) {
@@ -870,9 +880,9 @@
                 document.body.removeChild(a);
                 URL.revokeObjectURL(objectUrl);
             }, 1000);
-            postToIframe({ type: 'download.result', id: id, ok: true });
+            postToPage({ type: 'download.result', id: id, ok: true });
         }).catch(function() {
-            postToIframe({ type: 'download.result', id: id, ok: false });
+            postToPage({ type: 'download.result', id: id, ok: false });
         });
     }
 
@@ -884,7 +894,7 @@
         if (navigating) return;
         var id = data.id;
         if (!(data.blob instanceof Blob)) {
-            postToIframe({ type: 'download.result', id: id, ok: false });
+            postToPage({ type: 'download.result', id: id, ok: false });
             return;
         }
         var objectUrl = URL.createObjectURL(data.blob);
@@ -900,7 +910,7 @@
             document.body.removeChild(a);
             URL.revokeObjectURL(objectUrl);
         }, 1000);
-        postToIframe({ type: 'download.result', id: id, ok: true });
+        postToPage({ type: 'download.result', id: id, ok: true });
     }
 
     // Fetch bridge: the iframe's opaque origin makes every request it sends to
@@ -1144,6 +1154,92 @@
         });
     }
 
+    // What a page asks on its own channel and nowhere else: the app's storage,
+    // the clipboard, downloads, passkeys, the microphone and the camera, and,
+    // answered by the menu app (use-permission-request, use-push-registration),
+    // a grant's consent and push. Asked through the frame's window they are
+    // refused, so a page the frame holds that is not the one the shell asked
+    // for, which cannot reach the channel, uses none of them as the frame's
+    // app.
+    var MENU_REQUESTS = { 'request-permission': true, 'push-subscribe': true, 'push-status': true, 'push-unsubscribe': true };
+    function frameRequest(data) {
+        if (MENU_REQUESTS[data.type]) {
+            window.dispatchEvent(new CustomEvent('mochi-frame-request', {
+                detail: { data: data, reply: function(msg) { postToPage(msg); } }
+            }));
+            return;
+        }
+        switch (data.type) {
+            case 'storage.get':
+                handleStorageGet(data);
+                break;
+
+            case 'storage.set':
+                handleStorageSet(data);
+                break;
+
+            case 'storage.remove':
+                handleStorageRemove(data);
+                break;
+
+            case 'clipboard.write':
+                handleClipboardWrite(data);
+                break;
+
+            case 'download':
+                handleDownload(data);
+                break;
+
+            case 'download.content':
+                handleDownloadContent(data);
+                break;
+
+            case 'webauthn.create':
+                handleWebauthnCeremony(data, true);
+                break;
+
+            case 'webauthn.get':
+                handleWebauthnCeremony(data, false);
+                break;
+
+            case 'mic.start':
+                handleMicStart(data);
+                break;
+
+            case 'mic.probe':
+                postToPage({
+                    type: 'mic.probe.result',
+                    requestId: data.requestId,
+                    supported: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder)
+                });
+                break;
+
+            case 'mic.stop':
+                handleMicStop(data);
+                break;
+
+            case 'mic.cancel':
+                handleMicCancel(data);
+                break;
+
+            case 'camera.start':
+                handleCameraStart(data);
+                break;
+
+            case 'camera.stop':
+                handleCameraStop(data);
+                break;
+
+            case 'camera.probe':
+                postToPage({
+                    type: 'camera.probe.result',
+                    requestId: data.requestId,
+                    supported: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && typeof createImageBitmap !== 'undefined')
+                });
+                break;
+        }
+    }
+
     // A frame's first page that offered no channel with the frame's secret is
     // not the page the shell asked for: a redirect, or the frame navigating
     // before its first page said ready, put another page there, and it may
@@ -1261,7 +1357,7 @@
     function handleWebauthnCeremony(data, create) {
         webauthnAllowed().then(function(granted) {
             if (!granted) {
-                postToIframe({
+                postToPage({
                     type: create ? 'webauthn.create.result' : 'webauthn.get.result',
                     requestId: data.requestId,
                     // Bridge errors carry a DOMException-style name and nothing
@@ -1280,7 +1376,7 @@
         var optionsJSON = data.optionsJSON;
         var resultType = create ? 'webauthn.create.result' : 'webauthn.get.result';
         if (typeof PublicKeyCredential === 'undefined') {
-            postToIframe({ type: resultType, requestId: requestId,
+            postToPage({ type: resultType, requestId: requestId,
                 error: { name: 'NotSupportedError' } });
             return;
         }
@@ -1290,7 +1386,7 @@
                 ? PublicKeyCredential.parseCreationOptionsFromJSON(optionsJSON)
                 : PublicKeyCredential.parseRequestOptionsFromJSON(optionsJSON);
         } catch (err) {
-            postToIframe({ type: resultType, requestId: requestId,
+            postToPage({ type: resultType, requestId: requestId,
                 error: { name: err && err.name || 'TypeError', message: err && err.message || String(err) } });
             return;
         }
@@ -1299,13 +1395,13 @@
             : navigator.credentials.get({ publicKey: publicKey });
         promise.then(function(cred) {
             if (!cred || typeof cred.toJSON !== 'function') {
-                postToIframe({ type: resultType, requestId: requestId,
+                postToPage({ type: resultType, requestId: requestId,
                     error: { name: 'NotSupportedError' } });
                 return;
             }
-            postToIframe({ type: resultType, requestId: requestId, credential: cred.toJSON() });
+            postToPage({ type: resultType, requestId: requestId, credential: cred.toJSON() });
         }).catch(function(err) {
-            postToIframe({ type: resultType, requestId: requestId,
+            postToPage({ type: resultType, requestId: requestId,
                 error: { name: err && err.name || 'Error', message: err && err.message || String(err) } });
         });
     }
@@ -1382,7 +1478,7 @@
         if (micSession === session) micSession = null;
         hideMicIndicator();
 
-        postToIframe(payload);
+        postToPage(payload);
 
         // Flush a single queued retry after the in-flight GUM settles.
         if (!micSession && micStartQueue) {
@@ -1417,7 +1513,7 @@
                 sum += v * v;
             }
             var level = Math.min(1, Math.sqrt(sum / data.length) * 3.2);
-            postToIframe({
+            postToPage({
                 type: 'mic.level',
                 requestId: session.requestId,
                 level: level
@@ -1439,7 +1535,7 @@
         if (micGate) micGate.cancelled = true;
         // Drop any queued retry — navigation/unload must not open a new GUM.
         if (micStartQueue && micStartQueue.requestId != null) {
-            postToIframe({
+            postToPage({
                 type: 'mic.result',
                 requestId: micStartQueue.requestId,
                 ok: false,
@@ -1606,7 +1702,7 @@
         }
 
         showMicIndicator();
-        postToIframe({ type: 'mic.started', requestId: session.requestId });
+        postToPage({ type: 'mic.started', requestId: session.requestId });
     }
 
     // --- Shell-owned recording indicator --- Lives in the top window where the
@@ -1648,8 +1744,9 @@
     var cameraIndicatorEl = null;
 
     function postCameraFrame(msg, transfer) {
-        if (iframe && iframe.contentWindow) {
-            iframe.contentWindow.postMessage(msg, '*', transfer);
+        var channel = iframe ? frameState(iframe).channel : null;
+        if (channel) {
+            channel.postMessage(msg, transfer);
         } else if (transfer) {
             // No destination: close the bitmap now — an unposted frame would
             // otherwise hold its texture until GC.
@@ -1705,7 +1802,7 @@
         session.stream = null;
         if (cameraSession === session) cameraSession = null;
         hideCameraIndicator();
-        if (payload) postToIframe(payload);
+        if (payload) postToPage(payload);
     }
 
     function abortCameraSession() {
@@ -1730,7 +1827,7 @@
     function handleCameraStart(data) {
         if (navigating) return;
         if (cameraPermissionPending) {
-            postToIframe({
+            postToPage({
                 type: 'camera.result',
                 requestId: data.requestId,
                 ok: false,
@@ -1747,11 +1844,11 @@
             cameraPermissionPending = false;
             if (cameraGate === gate) cameraGate = null;
             if (gate.cancelled) {
-                postToIframe({ type: 'camera.result', requestId: data.requestId, ok: false, cancelled: true });
+                postToPage({ type: 'camera.result', requestId: data.requestId, ok: false, cancelled: true });
                 return;
             }
             if (!granted) {
-                postToIframe({
+                postToPage({
                     type: 'camera.result',
                     requestId: data.requestId,
                     ok: false,
@@ -1763,7 +1860,7 @@
         }).catch(function() {
             cameraPermissionPending = false;
             if (cameraGate === gate) cameraGate = null;
-            postToIframe({
+            postToPage({
                 type: 'camera.result',
                 requestId: data.requestId,
                 ok: false,
@@ -1776,7 +1873,7 @@
         if (navigating) return;
         var requestId = data.requestId;
         if (cameraSession && !cameraSession.settled) {
-            postToIframe({
+            postToPage({
                 type: 'camera.result',
                 requestId: requestId,
                 ok: false,
@@ -1785,7 +1882,7 @@
             return;
         }
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof createImageBitmap === 'undefined') {
-            postToIframe({
+            postToPage({
                 type: 'camera.result',
                 requestId: requestId,
                 ok: false,
@@ -1826,7 +1923,7 @@
                     if (session.cancelled || session.settled) return;
                     session.opened = true;
                     showCameraIndicator();
-                    postToIframe({ type: 'camera.result', requestId: requestId, ok: true, devices: devices });
+                    postToPage({ type: 'camera.result', requestId: requestId, ok: true, devices: devices });
                     pumpCameraFrames(session);
                 };
                 if (navigator.mediaDevices.enumerateDevices) {
@@ -1971,7 +2068,7 @@
     function handleMicStart(data) {
         if (navigating) return;
         if (micPermissionPending) {
-            postToIframe({
+            postToPage({
                 type: 'mic.result',
                 requestId: data.requestId,
                 ok: false,
@@ -1990,7 +2087,7 @@
             if (gate.cancelled) {
                 // A stop/cancel/navigation landed while consent was open — honor
                 // it and never open the microphone after the fact.
-                postToIframe({
+                postToPage({
                     type: 'mic.result',
                     requestId: data.requestId,
                     ok: false,
@@ -1999,7 +2096,7 @@
                 return;
             }
             if (!granted) {
-                postToIframe({
+                postToPage({
                     type: 'mic.result',
                     requestId: data.requestId,
                     ok: false,
@@ -2011,7 +2108,7 @@
         }).catch(function() {
             micPermissionPending = false;
             if (micGate === gate) micGate = null;
-            postToIframe({
+            postToPage({
                 type: 'mic.result',
                 requestId: data.requestId,
                 ok: false,
@@ -2029,7 +2126,7 @@
             // settle before opening another permission request.
             if (micSession.cancelled && micSession.state === 'requesting') {
                 if (micStartQueue && micStartQueue.requestId != null) {
-                    postToIframe({
+                    postToPage({
                         type: 'mic.result',
                         requestId: micStartQueue.requestId,
                         ok: false,
@@ -2040,7 +2137,7 @@
                 micStartQueue = data;
                 return;
             }
-            postToIframe({
+            postToPage({
                 type: 'mic.result',
                 requestId: requestId,
                 ok: false,
@@ -2049,7 +2146,7 @@
             return;
         }
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-            postToIframe({
+            postToPage({
                 type: 'mic.result',
                 requestId: requestId,
                 ok: false,
@@ -2110,7 +2207,7 @@
             return;
         }
         if (!session || session.settled || session.requestId !== requestId) {
-            postToIframe({
+            postToPage({
                 type: 'mic.result',
                 requestId: requestId,
                 ok: false,
@@ -2163,18 +2260,18 @@
             micGate.cancelled = true;
         }
         if (!session || session.settled) {
-            postToIframe({ type: 'mic.cancelled', requestId: requestId || 0 });
+            postToPage({ type: 'mic.cancelled', requestId: requestId || 0 });
             return;
         }
         if (requestId != null && requestId !== session.requestId) {
-            postToIframe({ type: 'mic.cancelled', requestId: requestId || 0 });
+            postToPage({ type: 'mic.cancelled', requestId: requestId || 0 });
             return;
         }
 
         session.cancelled = true;
 
         if (session.state === 'requesting') {
-            postToIframe({ type: 'mic.cancelled', requestId: session.requestId });
+            postToPage({ type: 'mic.cancelled', requestId: session.requestId });
             // Keep session until getUserMedia resolves so tracks can be stopped.
             return;
         }
@@ -2191,7 +2288,7 @@
                     cancelled: true
                 });
             }
-            postToIframe({ type: 'mic.cancelled', requestId: session.requestId });
+            postToPage({ type: 'mic.cancelled', requestId: session.requestId });
             return;
         }
 
@@ -2201,7 +2298,7 @@
             ok: false,
             cancelled: true
         });
-        postToIframe({ type: 'mic.cancelled', requestId: session.requestId });
+        postToPage({ type: 'mic.cancelled', requestId: session.requestId });
     }
 
     window.addEventListener('pagehide', abortMicSession);
@@ -2580,6 +2677,14 @@
                 }
                 if (offered.channel) offered.channel.close();
                 offered.channel = given;
+                var holder = iframe;
+                given.onmessage = function(message) {
+                    // Only while it is the channel of the frame on screen.
+                    if (holder !== iframe || frameState(holder).channel !== given) return;
+                    var asked = message.data;
+                    if (!asked || typeof asked !== 'object' || typeof asked.type !== 'string') return;
+                    frameRequest(asked);
+                };
                 break;
 
             case 'leaving':
@@ -2763,30 +2868,6 @@
                 }
                 break;
 
-            case 'storage.get':
-                handleStorageGet(data);
-                break;
-
-            case 'storage.set':
-                handleStorageSet(data);
-                break;
-
-            case 'storage.remove':
-                handleStorageRemove(data);
-                break;
-
-            case 'clipboard.write':
-                handleClipboardWrite(data);
-                break;
-
-            case 'download':
-                handleDownload(data);
-                break;
-
-            case 'download.content':
-                handleDownloadContent(data);
-                break;
-
             case 'fetch':
                 handleFetch(data, iframe);
                 break;
@@ -2834,50 +2915,6 @@
                 // saved them server-side, so re-source from /_/shell (as
                 // color-theme-set does for the theme) and broadcast that copy.
                 refreshLocale();
-                break;
-
-            case 'webauthn.create':
-                handleWebauthnCeremony(data, true);
-                break;
-
-            case 'webauthn.get':
-                handleWebauthnCeremony(data, false);
-                break;
-
-            case 'mic.start':
-                handleMicStart(data);
-                break;
-
-            case 'mic.probe':
-                postToIframe({
-                    type: 'mic.probe.result',
-                    requestId: data.requestId,
-                    supported: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder)
-                });
-                break;
-
-            case 'mic.stop':
-                handleMicStop(data);
-                break;
-
-            case 'mic.cancel':
-                handleMicCancel(data);
-                break;
-
-            case 'camera.start':
-                handleCameraStart(data);
-                break;
-
-            case 'camera.stop':
-                handleCameraStop(data);
-                break;
-
-            case 'camera.probe':
-                postToIframe({
-                    type: 'camera.probe.result',
-                    requestId: data.requestId,
-                    supported: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && typeof createImageBitmap !== 'undefined')
-                });
                 break;
 
             case 'language-set':

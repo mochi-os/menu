@@ -24,6 +24,15 @@
       if (!data || typeof data !== 'object') return;
       window.dispatchEvent(new MessageEvent('message', { data: data, origin: origin, source: window.parent }));
     };
+    // The page asks on it what it may ask nowhere else: the app's storage,
+    // the clipboard, downloads, passkeys, the microphone, the camera, grants
+    // and push (lib/web's shellRequest).
+    Object.defineProperty(window, '__mochi_send', {
+      configurable: true,
+      value: function (message, transfer) {
+        channel.port1.postMessage(message, transfer || []);
+      }
+    });
     window.parent.postMessage({ type: 'frame', secret: secret }, origin, [channel.port2]);
   } catch (e) {}
 })();

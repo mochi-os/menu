@@ -231,55 +231,43 @@ export function usePushRegistration() {
       setLocalAccount(null)
     }
 
-    function handleMessage(event: MessageEvent) {
-      const data = event.data
-      if (!data || typeof data !== 'object') return
-      // Only the currently-loaded app iframe may drive push state — mirror the
-      // permission hook's check. Without it a stale popup or nested frame that
-      // kept a handle to this window could subscribe, unsubscribe, or read the
-      // push account after the user moved on to another app.
+    // Asked on the channel of the page the shell loaded in the app frame, and
+    // nowhere else (shell.js, frameRequest): a stale popup, a nested frame or
+    // a page the frame holds that the shell did not ask for cannot reach it,
+    // so cannot subscribe, unsubscribe or read the push account as the app.
+    function handleMessage(event: Event) {
+      const detail = (event as CustomEvent).detail as
+        { data?: unknown; reply?: (message: unknown) => void } | undefined
+      const data = detail?.data as Record<string, unknown> | undefined
+      const reply = detail?.reply
+      if (!data || typeof data !== 'object' || typeof reply !== 'function')
+        return
       const appFrame = document.getElementById(
         'app-frame'
       ) as HTMLIFrameElement | null
-      if (!appFrame || event.source !== appFrame.contentWindow) return
-      const source = event.source as WindowProxy | null
+      if (!appFrame) return
       const id = data.id
 
       if (data.type === 'push-subscribe') {
         ;(async () => {
           try {
             if (!(await pushAllowed(appFrame))) {
-              source?.postMessage(
-                { type: 'push-result', id, ok: false, reason: 'forbidden' },
-                '*'
-              )
+              reply({ type: 'push-result', id, ok: false, reason: 'forbidden' })
               return
             }
             const permission = await push.requestPermission()
             if (permission !== 'granted') {
-              source?.postMessage(
-                { type: 'push-result', id, ok: false, reason: 'denied' },
-                '*'
-              )
+              reply({ type: 'push-result', id, ok: false, reason: 'denied' })
               return
             }
             const accountId = await ensurePushRegistered()
             if (accountId != null) {
-              source?.postMessage(
-                { type: 'push-result', id, ok: true, accountId },
-                '*'
-              )
+              reply({ type: 'push-result', id, ok: true, accountId })
             } else {
-              source?.postMessage(
-                { type: 'push-result', id, ok: false, reason: 'failed' },
-                '*'
-              )
+              reply({ type: 'push-result', id, ok: false, reason: 'failed' })
             }
           } catch {
-            source?.postMessage(
-              { type: 'push-result', id, ok: false, reason: 'error' },
-              '*'
-            )
+            reply({ type: 'push-result', id, ok: false, reason: 'error' })
           }
         })()
         return
@@ -289,32 +277,23 @@ export function usePushRegistration() {
         ;(async () => {
           try {
             if (!(await pushAllowed(appFrame))) {
-              source?.postMessage(
-                {
-                  type: 'push-unsubscribe-result',
-                  id,
-                  ok: false,
-                  reason: 'forbidden',
-                },
-                '*'
-              )
-              return
-            }
-            await removeBrowserAccount()
-            source?.postMessage(
-              { type: 'push-unsubscribe-result', id, ok: true },
-              '*'
-            )
-          } catch {
-            source?.postMessage(
-              {
+              reply({
                 type: 'push-unsubscribe-result',
                 id,
                 ok: false,
-                reason: 'error',
-              },
-              '*'
-            )
+                reason: 'forbidden',
+              })
+              return
+            }
+            await removeBrowserAccount()
+            reply({ type: 'push-unsubscribe-result', id, ok: true })
+          } catch {
+            reply({
+              type: 'push-unsubscribe-result',
+              id,
+              ok: false,
+              reason: 'error',
+            })
           }
         })()
         return
@@ -324,15 +303,12 @@ export function usePushRegistration() {
         ;(async () => {
           try {
             if (!(await pushAllowed(appFrame))) {
-              source?.postMessage(
-                {
-                  type: 'push-status-result',
-                  id,
-                  ok: false,
-                  reason: 'forbidden',
-                },
-                '*'
-              )
+              reply({
+                type: 'push-status-result',
+                id,
+                ok: false,
+                reason: 'forbidden',
+              })
               return
             }
             const permission = push.getPermission()
@@ -355,28 +331,28 @@ export function usePushRegistration() {
                 setLocalAccount(null)
               }
             }
-            source?.postMessage(
-              {
-                type: 'push-status-result',
-                id,
-                ok: true,
-                subscribed,
-                permission,
-              },
-              '*'
-            )
+            reply({
+              type: 'push-status-result',
+              id,
+              ok: true,
+              subscribed,
+              permission,
+            })
           } catch {
-            source?.postMessage(
-              { type: 'push-status-result', id, ok: false, reason: 'error' },
-              '*'
-            )
+            reply({
+              type: 'push-status-result',
+              id,
+              ok: false,
+              reason: 'error',
+            })
           }
         })()
         return
       }
     }
 
-    window.addEventListener('message', handleMessage)
-    return () => window.removeEventListener('message', handleMessage)
+    window.addEventListener('mochi-frame-request', handleMessage)
+    return () =>
+      window.removeEventListener('mochi-frame-request', handleMessage)
   }, [])
 }

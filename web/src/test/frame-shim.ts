@@ -3,23 +3,56 @@
 // This file is part of Mochi, licensed under the GNU AGPL v3 with the
 // Mochi Application Interface Exception - see license.txt and license-exception.md.
 
-// What core's iframe shim (public/iframe-shim.js) does in a frame's page: it
-// offers the page's own channel with the secret from the page's address, and
-// the shell sends the page its token on that channel alone. Here the channel
-// hands what the shell sends to the frame window's postMessage, which the
-// shell tests already record, and is offered as a frame's page first says
-// ready.
+// What core's iframe shim (public/iframe-shim.js) and lib/web's shellRequest
+// do in a frame's page, for tests that speak as the page through its window.
+// The shim offers the page's own channel with the secret from the page's
+// address as the page loads; here it is offered as the frame's page first
+// posts anything. What the shell sends on it goes to the frame window's
+// postMessage, which the tests already record. A request only the channel
+// carries - the app's storage, the clipboard, downloads, passkeys, the
+// microphone, the camera, a grant, push - is taken off the window and put on
+// the channel, as shellRequest sends it; where no shell took the channel, a
+// grant's or push's goes to the menu app as the shell hands it on.
 
 export type Channel = {
-  postMessage: (message: unknown) => void
+  postMessage: (message: unknown, transfer?: Transferable[]) => void
   close: () => void
+  onmessage?: ((event: { data: unknown }) => void) | null
 }
 
-/** Whether frames offer their channel as they first say ready. */
+/** Whether frames offer their channel and ask on it, as their pages do. */
 export const frameShim = { enabled: true }
+
+// The requests the shell takes on a page's channel alone (shell.js,
+// frameRequest), and those of them the menu app answers.
+const MENU = new Set([
+  'request-permission',
+  'push-subscribe',
+  'push-status',
+  'push-unsubscribe',
+])
+const REQUESTS = new Set([
+  ...MENU,
+  'storage.get',
+  'storage.set',
+  'storage.remove',
+  'clipboard.write',
+  'download',
+  'download.content',
+  'webauthn.create',
+  'webauthn.get',
+  'mic.start',
+  'mic.probe',
+  'mic.stop',
+  'mic.cancel',
+  'camera.start',
+  'camera.stop',
+  'camera.probe',
+])
 
 /** The frame whose window is source, among the page's frames. */
 function frameOf(source: unknown): HTMLIFrameElement | undefined {
+  if (!source) return undefined
   return [...document.querySelectorAll('iframe')].find(
     (frame) => frame.contentWindow === source
   )
@@ -27,7 +60,11 @@ function frameOf(source: unknown): HTMLIFrameElement | undefined {
 
 /** The secret the shell put in a frame's address. */
 export function frameSecret(frame: HTMLIFrameElement): string | null {
-  return new URL(frame.src, window.location.href).searchParams.get('_frame')
+  try {
+    return new URL(frame.src, window.location.href).searchParams.get('_frame')
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -39,12 +76,14 @@ export function offerChannel(
   frame: HTMLIFrameElement,
   options: {
     secret?: string | null
-    heard?: (message: unknown) => void
+    heard?: (message: unknown, transfer?: Transferable[]) => void
   } = {}
 ): Channel {
   const window_ = frame.contentWindow as Window
   const heard =
-    options.heard ?? ((message: unknown) => window_.postMessage(message, '*'))
+    options.heard ??
+    ((message: unknown, transfer?: Transferable[]) =>
+      window_.postMessage(message, '*', transfer ?? []))
   const channel: Channel = { postMessage: heard, close: () => {} }
   const secret =
     options.secret === undefined ? frameSecret(frame) : options.secret
@@ -54,21 +93,45 @@ export function offerChannel(
   Object.defineProperty(event, 'source', { value: window_ })
   Object.defineProperty(event, 'ports', { value: [channel] })
   window.dispatchEvent(event)
+  channels.set(frame, channel)
   return channel
 }
 
-const offered = new WeakSet<HTMLIFrameElement>()
+/** Ask on a frame's channel, as shellRequest does. */
+export function askOnChannel(frame: HTMLIFrameElement, data: unknown) {
+  channels.get(frame)?.onmessage?.({ data })
+}
+
+const channels = new WeakMap<HTMLIFrameElement, Channel>()
 
 // Ahead of the shell's own listener, which each test adds as it boots.
 window.addEventListener(
   'message',
   (event: MessageEvent) => {
     const data = event.data as Record<string, unknown> | null
-    if (!frameShim.enabled || !data || data.type !== 'ready') return
+    if (!frameShim.enabled || !data || typeof data !== 'object') return
+    if (data.type === 'frame') return
     const frame = frameOf(event.source)
-    if (!frame || offered.has(frame)) return
-    offered.add(frame)
-    offerChannel(frame)
+    if (!frame) return
+    if (!channels.has(frame)) offerChannel(frame)
+    if (typeof data.type !== 'string' || !REQUESTS.has(data.type)) return
+    event.stopImmediatePropagation()
+    const channel = channels.get(frame)
+    if (channel?.onmessage) {
+      channel.onmessage({ data })
+      return
+    }
+    if (MENU.has(data.type)) {
+      const window_ = frame.contentWindow as Window
+      window.dispatchEvent(
+        new CustomEvent('mochi-frame-request', {
+          detail: {
+            data,
+            reply: (message: unknown) => window_.postMessage(message, '*'),
+          },
+        })
+      )
+    }
   },
   true
 )
