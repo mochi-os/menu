@@ -110,6 +110,42 @@ describe('iframe shim: the page’s own channel to the shell', () => {
     expect(asked[0]).toEqual({ type: 'storage.get', id: 1, key: 'k' })
   })
 
+  // Firefox will not take a cross-origin window as a MessageEvent's source,
+  // which the shell is to a sandboxed frame's page.
+  it('hears the shell’s messages where the browser refuses the shell as a constructed source', async () => {
+    const Original = window.MessageEvent
+    class Strict extends Original {
+      constructor(type: string, init?: MessageEventInit) {
+        if (init && 'source' in init) {
+          throw new TypeError(
+            "MessageEvent constructor: 'source' member of MessageEventInit could not be converted"
+          )
+        }
+        super(type, init)
+      }
+    }
+    vi.stubGlobal('MessageEvent', Strict)
+    try {
+      const { parent, offers } = framed('/feeds/?_shell=1&_frame=abc123')
+      const port = offers[0].ports[0]
+      opened.push(port)
+      const heard: MessageEvent[] = []
+      const listen = (event: MessageEvent) => heard.push(event)
+      window.addEventListener('message', listen)
+      try {
+        port.postMessage({ type: 'init', token: 'app-token' })
+        await vi.waitFor(() => expect(heard).toHaveLength(1))
+        // THE POINT: the page's init arrives, from the shell, as in Chrome.
+        expect(heard[0].data).toEqual({ type: 'init', token: 'app-token' })
+        expect(heard[0].source).toBe(parent)
+      } finally {
+        window.removeEventListener('message', listen)
+      }
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it.each([
     ['a page whose address has no secret', '/feeds/?_shell=1'],
     ['a page reached by a redirect', '/other/page'],

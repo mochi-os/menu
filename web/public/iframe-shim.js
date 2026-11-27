@@ -22,7 +22,12 @@
     channel.port1.onmessage = function (event) {
       var data = event.data;
       if (!data || typeof data !== 'object') return;
-      window.dispatchEvent(new MessageEvent('message', { data: data, origin: origin, source: window.parent }));
+      // The shell as its source, set on the event rather than given to the
+      // constructor: Firefox refuses a cross-origin window there, and the
+      // page, of any build, takes a shell message by its source.
+      var relayed = new MessageEvent('message', { data: data, origin: origin });
+      Object.defineProperty(relayed, 'source', { value: window.parent });
+      window.dispatchEvent(relayed);
     };
     // The page asks on it what it may ask nowhere else: the app's storage,
     // the clipboard, downloads, passkeys, the microphone, the camera, grants
