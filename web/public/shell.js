@@ -867,8 +867,11 @@
     }
 
     // Download on the app's behalf: the sandboxed iframe cannot save (<a
-    // download> and blob clicks are ignored); the top window fetches with
-    // cookies and saves.
+    // download> and blob clicks are ignored), so the top window follows a
+    // link to the file, which the browser fetches with cookies and saves. A
+    // link and not the file's bytes as a blob: a browser embedded in an app
+    // (an Android WebView) hands a download to that app by its address, and
+    // a blob's address means nothing outside the page.
     function handleDownload(data, channel) {
         if (navigating) return;
         var id = data.id;
@@ -885,27 +888,14 @@
             postToChannel(channel, { type: 'download.result', id: id, ok: false });
             return;
         }
-        fetch(url.href, { credentials: 'same-origin' }).then(function(r) {
-            if (!r.ok) throw new Error('HTTP ' + r.status);
-            return r.blob();
-        }).then(function(blob) {
-            var objectUrl = URL.createObjectURL(blob);
-            var a = document.createElement('a');
-            a.href = objectUrl;
-            a.download = data.name || '';
-            a.style.display = 'none';
-            document.body.appendChild(a);
-            a.click();
-            // Delay cleanup so the browser resolves the blob URL before it's
-            // revoked; revoking immediately races with the download.
-            setTimeout(function() {
-                document.body.removeChild(a);
-                URL.revokeObjectURL(objectUrl);
-            }, 1000);
-            postToChannel(channel, { type: 'download.result', id: id, ok: true });
-        }).catch(function() {
-            postToChannel(channel, { type: 'download.result', id: id, ok: false });
-        });
+        var a = document.createElement('a');
+        a.href = url.href;
+        a.download = data.name || '';
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        postToChannel(channel, { type: 'download.result', id: id, ok: true });
     }
 
     // Save a Blob the app already holds (e.g. a generated export file) on its

@@ -1084,20 +1084,46 @@ describe('shell app id: every change is announced', () => {
 })
 
 describe('shell download: the app comes from the frame, not the top URL', () => {
-  // Whether the shell FETCHED is the guard's own outcome; whether the download
-  // then completes depends on blob plumbing this harness does not model.
-  function fetched(url: string) {
-    return vi.mocked(fetch).mock.calls.some(([u]) => String(u).includes(url))
+  // The links the shell followed: what the browser was asked to save.
+  let links: { href: string; download: string }[]
+
+  beforeEach(() => {
+    links = []
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(
+      function (this: HTMLAnchorElement) {
+        links.push({ href: this.href, download: this.download })
+      }
+    )
+  })
+
+  afterEach(() => {
+    vi.mocked(HTMLAnchorElement.prototype.click).mockRestore()
+  })
+
+  function followed(url: string) {
+    return links.some((link) => link.href.includes(url))
   }
 
-  it('fetches a URL in the frame stamped app', async () => {
+  it('follows a link to a URL in the frame stamped app', async () => {
     const shell = boot()
     await shell.start()
 
-    shell.send({ type: 'download', id: 1, url: '/feeds/report.csv' })
+    shell.send({ type: 'download', id: 1, url: '/feeds/report.csv', name: 'report.csv' })
     await shell.settle()
 
-    expect(fetched('/feeds/report.csv')).toBe(true)
+    // THE POINT: the browser is handed the file's own address, which a
+    // browser embedded in an app passes on to that app; a blob's it cannot.
+    expect(links).toEqual([
+      { href: window.location.origin + '/feeds/report.csv', download: 'report.csv' },
+    ])
+    expect(
+      vi.mocked(fetch).mock.calls.some(([u]) => String(u).includes('/feeds/report.csv'))
+    ).toBe(false)
+    expect(shell.posted).toContainEqual({
+      type: 'download.result',
+      id: 1,
+      ok: true,
+    })
   })
 
   it('refuses a URL naming another app', async () => {
@@ -1107,7 +1133,7 @@ describe('shell download: the app comes from the frame, not the top URL', () => 
     shell.send({ type: 'download', id: 2, url: '/settings/secrets.csv' })
     await shell.settle()
 
-    expect(fetched('/settings/secrets.csv')).toBe(false)
+    expect(followed('/settings/secrets.csv')).toBe(false)
     expect(shell.posted).toContainEqual({
       type: 'download.result',
       id: 2,
@@ -1124,7 +1150,7 @@ describe('shell download: the app comes from the frame, not the top URL', () => 
     shell.send({ type: 'download', id: 3, url: '/feeds/report.csv' })
     await shell.settle()
 
-    expect(fetched('/feeds/report.csv')).toBe(false)
+    expect(followed('/feeds/report.csv')).toBe(false)
     expect(shell.posted).toContainEqual({
       type: 'download.result',
       id: 3,
@@ -2157,32 +2183,39 @@ describe('shell token: only to the page the shell asked for', () => {
     shell.send({ type: 'ready' })
     await shell.settle()
 
-    let finish: (response: Response) => void = () => {}
-    const original = vi.mocked(fetch).getMockImplementation()!
-    vi.mocked(fetch).mockImplementation(((url: string, init?: RequestInit) =>
-      String(url).includes('/feeds/report.csv')
-        ? new Promise<Response>((resolve) => {
+    let finish: () => void = () => {}
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: () =>
+          new Promise<void>((resolve) => {
             finish = resolve
-          })
-        : original(url, init)) as typeof fetch)
-    askOnChannel(shell.iframe, {
-      type: 'download',
-      id: 5,
-      url: '/feeds/report.csv',
+          }),
+      },
     })
-    await shell.settle()
+    Object.defineProperty(navigator, 'userActivation', {
+      configurable: true,
+      value: { isActive: true },
+    })
+    try {
+      askOnChannel(shell.iframe, { type: 'clipboard.write', id: 5, text: 'x' })
+      await shell.settle()
 
-    // The user crosses to settings while the download runs.
-    shell.send({ type: 'navigate-external', url: '/settings/' })
-    await shell.settle()
-    const next: unknown[] = []
-    offerChannel(current(), { heard: (message) => next.push(message) })
-    finish(new Response('x', { status: 200 }))
-    await shell.settle()
+      // The user crosses to settings while the write runs.
+      shell.send({ type: 'navigate-external', url: '/settings/' })
+      await shell.settle()
+      const next: unknown[] = []
+      offerChannel(current(), { heard: (message) => next.push(message) })
+      finish()
+      await shell.settle()
 
-    // THE POINT: the settings page did not ask, and hears nothing of it.
-    expect(ofType(next, 'download.result')).toEqual([])
-    expect(ofType(asked, 'download.result')).toHaveLength(1)
+      // THE POINT: the settings page did not ask, and hears nothing of it.
+      expect(ofType(next, 'clipboard.result')).toEqual([])
+      expect(ofType(asked, 'clipboard.result')).toHaveLength(1)
+    } finally {
+      delete (navigator as { clipboard?: unknown }).clipboard
+      delete (navigator as { userActivation?: unknown }).userActivation
+    }
   })
 
   it('enters the app a redirect put a navigation’s first page in, replacing the top entry', async () => {
