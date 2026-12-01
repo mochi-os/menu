@@ -113,7 +113,10 @@ describe('iframe shim: the page’s own channel to the shell', () => {
   // Firefox will not take a cross-origin window as a MessageEvent's source,
   // which the shell is to a sandboxed frame's page.
   it('hears the shell’s messages where the browser refuses the shell as a constructed source', async () => {
-    const Original = window.MessageEvent
+    // One construct signature: @types/node declares a global MessageEvent
+    // too, and a class cannot extend the two merged.
+    const Original: new (type: string, init?: MessageEventInit) => MessageEvent =
+      window.MessageEvent
     class Strict extends Original {
       constructor(type: string, init?: MessageEventInit) {
         if (init && 'source' in init) {

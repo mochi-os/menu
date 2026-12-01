@@ -2127,6 +2127,13 @@ describe('shell token: only to the page the shell asked for', () => {
       configurable: true,
       value: { getUserMedia },
     })
+    // The links the shell followed, which is how it saves a file.
+    const links: string[] = []
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(
+      function (this: HTMLAnchorElement) {
+        links.push(this.href)
+      }
+    )
     try {
       const shell = boot()
       offerChannel(shell.iframe)
@@ -2163,12 +2170,9 @@ describe('shell token: only to the page the shell asked for', () => {
       expect(credentials.get).not.toHaveBeenCalled()
       expect(clipboard.writeText).not.toHaveBeenCalled()
       expect(getUserMedia).not.toHaveBeenCalled()
-      expect(
-        vi
-          .mocked(fetch)
-          .mock.calls.some(([url]) => String(url).includes('/feeds/report.csv'))
-      ).toBe(false)
+      expect(links.filter((href) => href.includes('/feeds/report.csv'))).toEqual([])
     } finally {
+      vi.mocked(HTMLAnchorElement.prototype.click).mockRestore()
       for (const name of ['credentials', 'clipboard', 'mediaDevices']) {
         delete (navigator as unknown as Record<string, unknown>)[name]
       }
