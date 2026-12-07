@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // This file is part of Mochi, licensed under the GNU AGPL v3 with the
 // Mochi Application Interface Exception - see license.txt and license-exception.md.
-import { push } from '@mochi/web'
+import { push, useAuthStore } from '@mochi/web'
 import { render, waitFor } from '@testing-library/react'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { frameShim } from './test/frame-shim'
@@ -146,6 +146,100 @@ describe('usePushRegistration source guard', () => {
         '*'
       )
     })
+  })
+})
+
+describe('usePushRegistration and the sign-in', () => {
+  // Signing out removed neither the browser's push account nor its
+  // subscription, so the signed-out user's notifications went on appearing.
+  it('takes the subscription down when a sign-out begins', async () => {
+    const unsubscribe = vi.fn(async () => true)
+    setServiceWorker({
+      pushManager: {
+        getSubscription: async () => ({
+          endpoint: 'https://push.example/x',
+          unsubscribe,
+        }),
+      },
+    })
+    vi.spyOn(push, 'isSupported').mockResolvedValue(true)
+    localStorage.setItem(
+      'mochi.push.account',
+      JSON.stringify({ id: 'a1', endpoint: 'https://push.example/x' })
+    )
+    render(<Harness />)
+
+    useAuthStore.getState().startLogoutTransition()
+    try {
+      await waitFor(() => expect(unsubscribe).toHaveBeenCalled())
+      expect(localStorage.getItem('mochi.push.account')).toBeNull()
+    } finally {
+      useAuthStore.getState().endLogoutTransition()
+    }
+  })
+
+  // An account reused as found kept the sign-in that first registered it, and
+  // the server removed it with that one; registering adds again, which binds
+  // the existing account to this sign-in.
+  it('registers an endpoint that already has an account through the add', async () => {
+    const added: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const address = String(url)
+        if (address.endsWith('/permissions/check'))
+          return {
+            ok: true,
+            json: async () => ({ data: { granted: true } }),
+          } as Response
+        if (address.includes('/push/vapid'))
+          return {
+            ok: true,
+            json: async () => ({ data: { key: 'vapid' } }),
+          } as Response
+        if (address.includes('/push/accounts/list'))
+          return {
+            ok: true,
+            json: async () => ({
+              data: [
+                {
+                  id: 'old',
+                  type: 'browser',
+                  identifier: 'https://push.example/x',
+                },
+              ],
+            }),
+          } as Response
+        if (address.includes('/push/accounts/add')) {
+          added.push(String(init?.body ?? ''))
+          return {
+            ok: true,
+            json: async () => ({ data: { id: 'old' } }),
+          } as Response
+        }
+        throw new Error('unexpected fetch: ' + address)
+      })
+    )
+    vi.spyOn(push, 'isSupported').mockResolvedValue(true)
+    vi.spyOn(push, 'requestPermission').mockResolvedValue('granted')
+    vi.spyOn(push, 'subscribe').mockResolvedValue({
+      endpoint: 'https://push.example/x',
+    } as PushSubscription)
+    vi.spyOn(push, 'getSubscriptionData').mockReturnValue({
+      endpoint: 'https://push.example/x',
+      auth: 'a',
+      p256dh: 'p',
+    })
+    render(<Harness />)
+
+    const post = send({ type: 'push-subscribe', id: 30 })
+    await waitFor(() => {
+      expect(post).toHaveBeenCalledWith(
+        { type: 'push-result', id: 30, ok: true, accountId: 'old' },
+        '*'
+      )
+    })
+    expect(added).toHaveLength(1)
   })
 })
 

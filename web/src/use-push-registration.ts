@@ -6,7 +6,7 @@
 // Also handles push-subscribe requests from app iframes via postMessage.
 // All API calls go through the menu's own backend (cookie auth).
 import { useEffect } from 'react'
-import { push } from '@mochi/web'
+import { push, useAuthStore } from '@mochi/web'
 import { menuFetch } from './menu-api'
 
 interface VapidKeyResponse {
@@ -130,16 +130,29 @@ async function ensurePushRegistered(): Promise<string | null> {
     setLocalAccount(null)
   }
 
-  // Find the account matching this device's endpoint (other devices keep theirs).
-  const existing = await findBrowserAccountByEndpoint(sub.endpoint)
-  if (existing) {
-    setLocalAccount({ id: existing.id, endpoint: sub.endpoint })
-    return existing.id
-  }
+  // Added even when this endpoint already has an account: the add updates
+  // that one in place, and binds it to this sign-in, which the server removes
+  // it with when the session ends. Reused as found, an account kept the
+  // sign-in that first registered it, and went with that one.
+  const id = await createBrowserAccount(sub)
+  if (id != null) setLocalAccount({ id, endpoint: sub.endpoint })
+  return id
+}
 
-  const newId = await createBrowserAccount(sub)
-  if (newId != null) setLocalAccount({ id: newId, endpoint: sub.endpoint })
-  return newId
+/**
+ * Takes this browser's push subscription down as the user signs out. The
+ * server removes the account bound to the sign-in at /_/logout; this ends the
+ * subscription itself, so the service worker shows nothing more, and the next
+ * person to enable push here starts from a fresh endpoint rather than one that
+ * still reaches the previous user. Best effort, under way while the logout is
+ * posted.
+ */
+export async function forgetBrowserPush(): Promise<void> {
+  setLocalAccount(null)
+  if (!(await push.isSupported())) return
+  const reg = await navigator.serviceWorker.getRegistration()
+  const sub = reg ? await reg.pushManager.getSubscription() : null
+  if (sub) await sub.unsubscribe()
 }
 
 /** How long to wait for shell.js to resolve an app id before failing closed. */
@@ -210,6 +223,17 @@ async function pushAllowed(frame: HTMLIFrameElement): Promise<boolean> {
  * permission).
  */
 export function usePushRegistration() {
+  // A sign-out, however it begins, takes this browser's subscription down as
+  // the logout is posted (forgetBrowserPush).
+  useEffect(
+    () =>
+      useAuthStore.subscribe((state, previous) => {
+        if (state.isLogoutInProgress && !previous.isLogoutInProgress)
+          void forgetBrowserPush().catch(() => {})
+      }),
+    []
+  )
+
   useEffect(() => {
     async function removeBrowserAccount(): Promise<void> {
       const local = getLocalAccount()

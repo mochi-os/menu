@@ -4,6 +4,7 @@
   "version": "0.0.0",
   "license": "AGPL-3.0-only",
   "type": "module",
+  "prettier": "@mochi/web/configuration/prettier",
   "scripts": {
     "dev": "vite",
     "build": "if [ \"$BUILD_LOCALES\" = en ]; then vite build; else tsc -b && vite build; fi",
@@ -13,7 +14,7 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
-    "i18n:extract": "lingui extract",
+    "i18n:extract": "lingui extract --clean",
     "i18n:check": "lingui extract --clean && git diff --exit-code -- src/locales || (echo \"\\033[1;31mCatalogs out of date — run pnpm i18n:extract and commit.\\033[0m\" && exit 1)"
   },
   "dependencies": {

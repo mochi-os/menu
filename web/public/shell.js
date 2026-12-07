@@ -15,8 +15,7 @@
     var currentAppPath = getAppNameFromPath(framePath(window.location.pathname));
     // Server-resolved entity id of the loaded app, set by fetchToken; null
     // until the first token resolves and during cross-app navigation.
-    // Permission checks key on this; localStorage namespacing keys on
-    // currentAppPath.
+    // Permission checks and the app's localStorage namespace key on this.
     var currentAppEntity = null;
 
     // Entries the shell itself pushed. navigate-back may not pop past them.
@@ -130,7 +129,7 @@
     // timers capture it and bail when it has moved, since a late response names
     // the previous app.
     var navigationEpoch = 0;
-    var navigating = false; // true during cross-app navigation (blocks storage requests)
+    var navigating = false; // true during cross-app navigation (completeTransition clears it)
     var progressBar = document.getElementById('shell-progress');
 
     // --- Locale state ---
@@ -138,9 +137,22 @@
 
     // --- Language state ---
     // BCP 47 tag (e.g. "en", "fr", "zh-Hant") for the active i18n catalog.
-    // Sourced from /_/shell init data; updated when an app broadcasts
-    // language-set so all open iframes pick up the change without a reload.
+    // Sourced from /_/shell init data; re-read from /_/shell when an app
+    // reports language-set, so all open iframes pick up the change without a
+    // reload.
     var currentLanguage = null;
+    // The direction core says currentLanguage is written in, "rtl" or "ltr",
+    // or null from a core older than the field, when the shell and the apps
+    // judge by their own lists.
+    var currentDirection = null;
+    // Counts the re-reads language-set starts: only the last one's answer is
+    // installed, so an earlier read answered late cannot put back the
+    // language the user has just changed from.
+    var languageReads = 0;
+
+    function direction_valid(value) {
+        return value === 'rtl' || value === 'ltr';
+    }
 
     // Lowercase BCP 47, matching core's valid(tag, "locale") so the two agree
     // on what a language is, plus a length bound core's pattern lacks - its
@@ -252,6 +264,44 @@
         }).catch(function() {
             // Keep the locale installed at page load.
         });
+    }
+
+    // Re-reads the server's language after an app reports a change, as
+    // refreshLocale does the locale: the app has saved the preference, and
+    // only the server's copy, with the direction core says it is written in,
+    // reaches the shell's own page and every iframe. Taken as the app posted
+    // it, any app could put every other app, and the shell's own layout, into
+    // a language of its choosing for the rest of the session.
+    function refreshLanguage() {
+        var read = ++languageReads;
+        return fetch('/_/shell', {
+            method: 'POST',
+            credentials: 'same-origin'
+        }).then(function(r) {
+            return r.ok ? r.json() : null;
+        }).then(function(data) {
+            if (read !== languageReads) return;
+            if (!data || !language_valid(data.language)) return;
+            currentLanguage = data.language;
+            currentDirection = direction_valid(data.direction) ? data.direction : null;
+            postToIframe({ type: 'language-change', language: currentLanguage, direction: currentDirection });
+            try { localStorage.setItem('mochi:language', currentLanguage); } catch (e) {}
+            applyShellDirection();
+        }).catch(function() {
+            // Keep the language installed until now.
+        });
+    }
+
+    // Turn the shell page's own direction to the language's, so #menu's
+    // logical positioning lands on the correct visual side without a reload:
+    // as core says it, or by the shell's own list from a core that does not.
+    function applyShellDirection() {
+        var rtl = { ar:1, he:1, iw:1, fa:1, ur:1, ps:1, sd:1, ckb:1, yi:1, dv:1 };
+        var lang = (currentLanguage || 'en').toLowerCase();
+        var isRtl = currentDirection ? currentDirection === 'rtl'
+            : (lang === 'en-x-pseudo-rtl' || !!rtl[lang.split('-')[0]]);
+        document.documentElement.lang = lang;
+        document.documentElement.dir = isRtl ? 'rtl' : 'ltr';
     }
 
     function clearThemeVars() {
@@ -429,18 +479,37 @@
     var unsaved = false;
     // The navigation held while the page asks its user, run on its answer.
     var leavePending = null;
+    // When the page last answered "stay", and how long after it another
+    // attempt to leave is taken as the user insisting.
+    var leaveRefused = 0;
+    var LEAVE_INSIST_MS = 10000;
+
+    // Whether an attempt to leave now goes through without asking: one is
+    // already being asked, or the page refused one moments ago. A page that
+    // never answers, or answers every request at once with "stay" without
+    // showing its user anything, cannot then hold the user: their second
+    // attempt always wins.
+    function leaveInsisted() {
+        return !!leavePending || (leaveRefused > 0 && Date.now() - leaveRefused < LEAVE_INSIST_MS);
+    }
+
+    // Let the page's edits go: nothing is held, asked or remembered.
+    function leaveForced() {
+        leavePending = null;
+        leaveRefused = 0;
+        unsaved = false;
+    }
 
     // Run a navigation that replaces the frame, asking the page first while it
-    // holds unsaved edits. A second attempt while one is being asked goes
-    // through, so a page that never answers cannot trap the user.
+    // holds unsaved edits. A second attempt while one is being asked, or soon
+    // after the page said stay, goes through (leaveInsisted).
     function guardLeave(go) {
         if (!unsaved) {
             go();
             return;
         }
-        if (leavePending) {
-            leavePending = null;
-            unsaved = false;
+        if (leaveInsisted()) {
+            leaveForced();
             go();
             return;
         }
@@ -456,8 +525,7 @@
         var container = iframe.parentNode;
 
         // The page that held unsaved edits is going; nothing is held for the next.
-        unsaved = false;
-        leavePending = null;
+        leaveForced();
 
         // Forget sidebar presence until the new app announces whether it has
         // a sidebar via postMessage. Kept, the old app's answer would describe
@@ -515,7 +583,7 @@
         // The flag is cleared here and nowhere else, and only by the
         // transition that owns it. It used to be cleared by the 'ready'
         // message, which any iframe may send at any time - so any app could
-        // turn off the guard that ten handlers depend on. An app that
+        // turn off the guard the handlers below depend on. An app that
         // withheld 'ready' could then reach the same state through the
         // watchdog, which fired against whatever navigation was in flight
         // rather than the one it was armed for.
@@ -623,13 +691,19 @@
 
     // --- Token management ---
 
-    function fetchToken(appName) {
+    // The token for appName's page. path, the frame's own address, asks core
+    // for the domain route serving it as well (the answer's domain, null
+    // where none does): per frame, as the page the shell first loaded on says
+    // nothing of the path the user has moved to since. A refresh names none.
+    function fetchToken(appName, path) {
         var epoch = navigationEpoch;
+        var body = { app: appName };
+        if (typeof path === 'string' && path.charAt(0) === '/') body.path = path;
         return fetch('/_/token', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             credentials: 'same-origin'
-        ,   body: JSON.stringify({ app: appName })
+        ,   body: JSON.stringify(body)
         }).then(function(r) {
             if (!r.ok) throw new Error('Token fetch failed');
             return r.json();
@@ -640,9 +714,13 @@
             // under the NEW epoch, and its late answer would otherwise become
             // the mounted app's identity for every permission gate.
             if (data.app && epoch === navigationEpoch && appName === currentAppPath) {
+                if (currentAppEntity !== data.app) storageUsed = -1;
                 currentAppEntity = data.app;
                 // Expose for menu app (e.g. subscribe-notifications needs entity ID)
                 setShellAppId(data.app);
+                // The app's storage is keyed on the id: what asked before it
+                // was known is answered now.
+                storageDrain();
             }
             return data;
         });
@@ -764,27 +842,57 @@
 
     // --- localStorage proxy (namespaced by app ID) ---
 
-    var storagePrefix = 'app:' + currentAppPath + ':';
-    // Characters this app holds under its prefix, summed on first use and
+    // An app's keys are kept under 'app:<id>:', the id /_/token answers for
+    // its frame (currentAppEntity): the same for every address the app is
+    // reached by, its own path or a direct entity URL, where the URL's first
+    // segment is the entity's. An id holds no ':' either, which a segment
+    // may. Until it is known a request waits (storageWaiting).
+    function storagePrefix() {
+        return 'app:' + currentAppEntity + ':';
+    }
+    // The namespace of shells before the id, 'app:<first path segment>:',
+    // read where the id's holds nothing and cleared with it, so what a user
+    // set survives the change. For one release.
+    var storageLegacy = 'app:' + currentAppPath + ':';
+    // Characters this app holds under its prefixes, summed on first use and
     // kept current by set/remove. STORAGE_MAXIMUM bounds one write; this
     // bounds the app, so the origin's pool cannot be filled with a few
     // hundred writes to fresh keys.
     var STORAGE_APP_MAXIMUM = 256 * 1024;
     var storageUsed = -1;
+    // Requests made before the frame's app id was known, each with the
+    // channel it came on, answered in order once it is (storageDrain). Bounded:
+    // a get left out times out in the page, which reads that as unknown, not
+    // as nothing stored.
+    var storageWaiting = [];
+    var STORAGE_WAITING_MAXIMUM = 100;
 
     function storageSelect(app) {
-        storagePrefix = 'app:' + app + ':';
+        storageLegacy = 'app:' + app + ':';
         storageUsed = -1;
+        storageWaiting = [];
+    }
+
+    // The prefixes this app's keys sit under: its id's, and the legacy one
+    // where that differs.
+    function storagePrefixes() {
+        var prefix = storagePrefix();
+        return prefix === storageLegacy ? [prefix] : [prefix, storageLegacy];
     }
 
     function storageUsage() {
         if (storageUsed >= 0) return storageUsed;
         var total = 0;
+        var prefixes = storagePrefixes();
         try {
             for (var i = 0; i < localStorage.length; i++) {
                 var name = localStorage.key(i);
-                if (name && name.indexOf(storagePrefix) === 0) {
-                    total += name.length - storagePrefix.length + (localStorage.getItem(name) || '').length;
+                if (!name) continue;
+                for (var p = 0; p < prefixes.length; p++) {
+                    if (name.indexOf(prefixes[p]) === 0) {
+                        total += name.length - prefixes[p].length + (localStorage.getItem(name) || '').length;
+                        break;
+                    }
                 }
             }
         } catch(e) { /* ignore */ }
@@ -796,15 +904,51 @@
         return typeof data.key === 'string' && data.key.length <= STORAGE_MAXIMUM;
     }
 
-    function handleStorageGet(data) {
-        if (navigating) return;
+    // A storage request from the page in the shell's frame, on that page's
+    // channel, the only one the channel handler hears: run now, or held
+    // until the app's id is known. A cross-app navigation holds it too
+    // rather than refusing it: the frame is already the incoming app's, and
+    // the id is cleared until that app's own is known, so nothing it asks
+    // reaches the outgoing app's values, while a page that reads its storage
+    // as it loads is answered instead of waiting out its read.
+    function storageRequest(data, channel) {
+        if (!currentAppEntity) {
+            if (storageWaiting.length < STORAGE_WAITING_MAXIMUM) storageWaiting.push({ data: data, channel: channel });
+            return;
+        }
+        storageRun(data, channel);
+    }
+
+    // Only while the page that asked is still the frame's: one that has
+    // gone, or whose frame was replaced, is answered nothing.
+    function storageDrain() {
+        var waiting = storageWaiting;
+        storageWaiting = [];
+        var current = iframe ? frameState(iframe).channel : null;
+        for (var i = 0; i < waiting.length; i++) {
+            if (current && waiting[i].channel === current) storageRun(waiting[i].data, waiting[i].channel);
+        }
+    }
+
+    function storageRun(data, channel) {
+        switch (data.type) {
+            case 'storage.get': handleStorageGet(data, channel); break;
+            case 'storage.set': handleStorageSet(data); break;
+            case 'storage.remove': handleStorageRemove(data); break;
+        }
+    }
+
+    function handleStorageGet(data, channel) {
         var value = null;
         if (storageKey(data)) {
             try {
-                value = localStorage.getItem(storagePrefix + data.key);
+                value = localStorage.getItem(storagePrefix() + data.key);
+                if (value === null && storageLegacy !== storagePrefix()) {
+                    value = localStorage.getItem(storageLegacy + data.key);
+                }
             } catch(e) { /* ignore */ }
         }
-        postToPage({
+        postToChannel(channel, {
             type: 'storage.result',
             id: data.id,
             value: value
@@ -812,14 +956,13 @@
     }
 
     function handleStorageSet(data) {
-        if (navigating) return;
         if (!storageKey(data) || typeof data.value !== 'string') return;
         // localStorage is one pool for the whole origin, shared with every
         // other app's namespace and with the shell's own keys. Uncapped, one
         // app can fill it and every later write anywhere fails silently.
         if (data.key.length + data.value.length > STORAGE_MAXIMUM) return;
         try {
-            var name = storagePrefix + data.key;
+            var name = storagePrefix() + data.key;
             var existing = localStorage.getItem(name);
             var next = storageUsage() - (existing === null ? 0 : data.key.length + existing.length)
                 + data.key.length + data.value.length;
@@ -829,13 +972,18 @@
         } catch(e) { /* ignore */ }
     }
 
+    // Under the legacy prefix too: left there, the key would be read back
+    // through the fallback once its new copy is gone.
     function handleStorageRemove(data) {
-        if (navigating || !storageKey(data)) return;
+        if (!storageKey(data)) return;
         try {
-            var name = storagePrefix + data.key;
-            var existing = localStorage.getItem(name);
-            localStorage.removeItem(name);
-            if (existing !== null && storageUsed >= 0) storageUsed -= data.key.length + existing.length;
+            var prefixes = storagePrefixes();
+            for (var p = 0; p < prefixes.length; p++) {
+                var name = prefixes[p] + data.key;
+                var existing = localStorage.getItem(name);
+                localStorage.removeItem(name);
+                if (existing !== null && storageUsed >= 0) storageUsed -= data.key.length + existing.length;
+            }
         } catch(e) { /* ignore */ }
     }
 
@@ -888,14 +1036,32 @@
             postToChannel(channel, { type: 'download.result', id: id, ok: false });
             return;
         }
-        var a = document.createElement('a');
-        a.href = url.href;
-        a.download = data.name || '';
-        a.style.display = 'none';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        postToChannel(channel, { type: 'download.result', id: id, ok: true });
+        // The browser follows a link wherever its answer redirects, with the
+        // session cookie, so an app's action answering with a redirect would
+        // send the user's credentialed request to another app's action or a
+        // core endpoint, silently, as often as the app asked. A link cannot
+        // refuse a redirect, so the address is asked first, refusing one as
+        // the fetch bridge does (redirect: 'manual' answers it as an opaque
+        // redirect, unfollowed). A download that legitimately redirects
+        // within its app is asked for again by the page at the final
+        // address. A probe that fails says nothing of the answer, and the
+        // link is not followed either.
+        fetch(url.href, { method: 'HEAD', redirect: 'manual', credentials: 'same-origin' }).then(function(response) {
+            if (!response || response.type === 'opaqueredirect') {
+                postToChannel(channel, { type: 'download.result', id: id, ok: false });
+                return;
+            }
+            var a = document.createElement('a');
+            a.href = url.href;
+            a.download = data.name || '';
+            a.style.display = 'none';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            postToChannel(channel, { type: 'download.result', id: id, ok: true });
+        }).catch(function() {
+            postToChannel(channel, { type: 'download.result', id: id, ok: false });
+        });
     }
 
     // Save a Blob the app already holds (e.g. a generated export file) on its
@@ -1125,9 +1291,21 @@
         // An unstamped frame gets no token: 'ready' refuses it too.
         if (app === null) return;
         var state = frameState(frame);
-        state.token = fetchToken(app);
+        state.token = fetchToken(app, frameAddress(frame));
         // Settled by 'ready', if it comes; a frame replaced first wastes it.
         state.token.catch(function() {});
+    }
+
+    // The address a frame was made for as core routes a request for it: the
+    // path alone, decoded, for the domain route /_/token resolves (fetchToken).
+    function frameAddress(frame) {
+        var path;
+        try {
+            path = new URL(stripShell(frame.getAttribute('src') || ''), window.location.href).pathname;
+        } catch (e) {
+            return '';
+        }
+        try { return decodeURIComponent(path); } catch (e) { return path; }
     }
 
     // The page in this frame has gone. Its requests end now, before the next
@@ -1189,15 +1367,9 @@
         }
         switch (data.type) {
             case 'storage.get':
-                handleStorageGet(data);
-                break;
-
             case 'storage.set':
-                handleStorageSet(data);
-                break;
-
             case 'storage.remove':
-                handleStorageRemove(data);
+                storageRequest(data, channel);
                 break;
 
             case 'clipboard.write':
@@ -2675,7 +2847,7 @@
         // edits the shell steps back to the page, asks it, and repeats the
         // step if the user leaves. The step is the change in depth, which every
         // entry the shell pushes records.
-        if (unsaved && !leavePending) {
+        if (unsaved && !leaveInsisted()) {
             var state = history.state;
             var after = (state && typeof state.depth === 'number' && state.depth > 0) ? state.depth : 0;
             var step = after - shellHistoryDepth;
@@ -2686,10 +2858,10 @@
                 return;
             }
         }
-        if (leavePending) {
-            // Moved again while asked: the user insists.
-            leavePending = null;
-            unsaved = false;
+        if (leaveInsisted()) {
+            // Moved again while asked, or soon after the page said stay: the
+            // user insists.
+            leaveForced();
         }
         lastNavigatedPath = path;
         historyDepthRestore();
@@ -2812,13 +2984,16 @@
                 // navigation, and fetchToken also sets currentAppEntity, which
                 // a granted permission is recorded against.
                 var requester = event.source;
-                Promise.all([state.token || fetchToken(appName), shellConfigReady]).then(function(results) {
+                Promise.all([state.token || fetchToken(appName, frameAddress(asker)), shellConfigReady]).then(function(results) {
                     if (!iframe || iframe.contentWindow !== requester) return; // navigated away: this token is not theirs
                     if (frameState(asker).page !== page) return; // the page that asked has gone; the window now holds another
                     var tokenData = results[0];
                     var sc = shellConfig || {};
                     if (!currentLocale && sc.locale) currentLocale = sc.locale;
-                    if (!currentLanguage && sc.language) currentLanguage = sc.language;
+                    if (!currentLanguage && sc.language) {
+                        currentLanguage = sc.language;
+                        currentDirection = direction_valid(sc.direction) ? sc.direction : null;
+                    }
                     var theme = document.documentElement.classList.contains('dark') ? 'dark' : 'light';
                     var initMsg = {
                         type: 'init',
@@ -2840,9 +3015,16 @@
                         // (fetch.port), whose answers no later page hears.
                         port: true,
                         sidebarOpen: sidebarOpen,
-                        domain: sc.domain || null,
+                        // The domain route serving this frame's own address,
+                        // as its mint answers it; a core that does not
+                        // answers no key, and the shell page's own stands.
+                        domain: (tokenData && Object.prototype.hasOwnProperty.call(tokenData, 'domain'))
+                            ? (tokenData.domain || null) : (sc.domain || null),
                         locale: currentLocale || null,
                         language: currentLanguage || null,
+                        // The direction core says the language is written
+                        // in; null from an older core, when the page judges.
+                        direction: currentLanguage ? currentDirection : null,
                         // Who is signed in, so the page need not ask
                         // /_/identity: the id and name its own token already
                         // reads there, and nothing more. From the frame's own
@@ -2878,7 +3060,8 @@
                         sidebarOpen: sidebarOpen,
                         domain: null,
                         locale: currentLocale || null,
-                        language: currentLanguage || null
+                        language: currentLanguage || null,
+                        direction: currentLanguage ? currentDirection : null
                     };
                     if (currentColorTheme) initMsg.colorTheme = currentColorTheme;
                     postInit(initMsg, channel);
@@ -2903,8 +3086,11 @@
                 var go = leavePending;
                 leavePending = null;
                 if (data.proceed === true) {
-                    unsaved = false;
+                    leaveForced();
                     go();
+                } else {
+                    // Remembered, so the user's next attempt goes through.
+                    leaveRefused = Date.now();
                 }
                 break;
 
@@ -2994,29 +3180,18 @@
                 break;
 
             case 'language-set':
-                // App changed the i18n language — store and forward so every
-                // open iframe re-activates its Lingui catalog without a reload.
-                // The value is app-supplied and reaches shared state, so it is
-                // checked first; a tag that cannot be parsed has no correct
-                // reading, and currentLanguage already holds a good one from
-                // /_/shell.
+                // App changed the i18n language: re-source it from /_/shell,
+                // as locale-set does, and forward the server's copy so every
+                // open iframe re-activates its Lingui catalog without a
+                // reload. The app's value never enters shared state; a tag
+                // that cannot be parsed is no report of a change and asks
+                // nothing.
                 //
                 // No cookie is written here. mochi_language is the server's,
                 // set from /_/shell: routing it through the shell made an
                 // origin-wide cookie write reachable by any app in the frame.
                 if (!language_valid(data.language)) break;
-                currentLanguage = data.language;
-                postToIframe({ type: 'language-change', language: currentLanguage });
-                try { localStorage.setItem('mochi:language', currentLanguage); } catch (e) {}
-                // Flip the shell page's own direction so #menu's logical
-                // positioning lands on the correct visual side without reload.
-                (function() {
-                    var rtl = { ar:1, he:1, iw:1, fa:1, ur:1, ps:1, sd:1, ku:1, ckb:1, yi:1, dv:1 };
-                    var lang = (currentLanguage || 'en').toLowerCase();
-                    var isRtl = lang === 'en-x-pseudo-rtl' || !!rtl[lang.split('-')[0]];
-                    document.documentElement.lang = lang;
-                    document.documentElement.dir = isRtl ? 'rtl' : 'ltr';
-                })();
+                refreshLanguage();
                 break;
         }
     });

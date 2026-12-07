@@ -7,6 +7,7 @@ import { Trans, useLingui } from '@lingui/react/macro'
 import {
   cn,
   useAuthStore,
+  useFormat,
   useScreenSize,
   useDialogState,
   EntityAvatar,
@@ -134,6 +135,7 @@ function useSidebarPresent(): boolean | null {
 
 export function MochiShellMenu() {
   const { t } = useLingui()
+  const { formatNumber } = useFormat()
   usePushRegistration()
   const { dialog: permissionDialog } = usePermissionRequest()
   const [signOutOpen, setSignOutOpen] = useDialogState()
@@ -338,7 +340,7 @@ export function MochiShellMenu() {
         ) : (
           <>
             <Trans>Notifications</Trans>
-            {unreadCount > 0 && ` (${unreadCount})`}
+            {unreadCount > 0 && ` (${formatNumber(unreadCount)})`}
           </>
         )}
       </span>
