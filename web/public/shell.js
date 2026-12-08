@@ -718,8 +718,10 @@
                 currentAppEntity = data.app;
                 // Expose for menu app (e.g. subscribe-notifications needs entity ID)
                 setShellAppId(data.app);
-                // The app's storage is keyed on the id: what asked before it
-                // was known is answered now.
+                // The app's storage is keyed on the id: what the path kept
+                // moves to it, and what asked before it was known is
+                // answered now.
+                storageMove();
                 storageDrain();
             }
             return data;
@@ -850,11 +852,11 @@
     function storagePrefix() {
         return 'app:' + currentAppEntity + ':';
     }
-    // The namespace of shells before the id, 'app:<first path segment>:',
-    // read where the id's holds nothing and cleared with it, so what a user
-    // set survives the change. For one release.
+    // The namespace of shells before the id, 'app:<first path segment>:'. Its
+    // keys move to the id's prefix once the id is known (storageMove), so
+    // what a user set survives the change and nothing reads the old prefix.
     var storageLegacy = 'app:' + currentAppPath + ':';
-    // Characters this app holds under its prefixes, summed on first use and
+    // Characters this app holds under its prefix, summed on first use and
     // kept current by set/remove. STORAGE_MAXIMUM bounds one write; this
     // bounds the app, so the origin's pool cannot be filled with a few
     // hundred writes to fresh keys.
@@ -873,26 +875,44 @@
         storageWaiting = [];
     }
 
-    // The prefixes this app's keys sit under: its id's, and the legacy one
-    // where that differs.
-    function storagePrefixes() {
+    // Moves this app's keys from the path's prefix, where shells before the
+    // id kept them, to the id's, once the id is known. A key the id's prefix
+    // already holds was written since and is kept; the old copy goes either
+    // way. One that cannot be written (the pool is full) stays where it was,
+    // to move on a later load. Once a browser's keys have moved there is
+    // nothing under the old prefix to find.
+    function storageMove() {
         var prefix = storagePrefix();
-        return prefix === storageLegacy ? [prefix] : [prefix, storageLegacy];
+        if (prefix === storageLegacy) return;
+        try {
+            var names = [];
+            for (var i = 0; i < localStorage.length; i++) {
+                var name = localStorage.key(i);
+                if (name && name.indexOf(storageLegacy) === 0) names.push(name);
+            }
+            for (var n = 0; n < names.length; n++) {
+                var key = names[n].slice(storageLegacy.length);
+                var value = localStorage.getItem(names[n]);
+                try {
+                    if (value !== null && localStorage.getItem(prefix + key) === null) {
+                        localStorage.setItem(prefix + key, value);
+                    }
+                    localStorage.removeItem(names[n]);
+                } catch(e) { /* left for a later load */ }
+            }
+        } catch(e) { /* ignore */ }
+        storageUsed = -1;
     }
 
     function storageUsage() {
         if (storageUsed >= 0) return storageUsed;
         var total = 0;
-        var prefixes = storagePrefixes();
+        var prefix = storagePrefix();
         try {
             for (var i = 0; i < localStorage.length; i++) {
                 var name = localStorage.key(i);
-                if (!name) continue;
-                for (var p = 0; p < prefixes.length; p++) {
-                    if (name.indexOf(prefixes[p]) === 0) {
-                        total += name.length - prefixes[p].length + (localStorage.getItem(name) || '').length;
-                        break;
-                    }
+                if (name && name.indexOf(prefix) === 0) {
+                    total += name.length - prefix.length + (localStorage.getItem(name) || '').length;
                 }
             }
         } catch(e) { /* ignore */ }
@@ -943,9 +963,6 @@
         if (storageKey(data)) {
             try {
                 value = localStorage.getItem(storagePrefix() + data.key);
-                if (value === null && storageLegacy !== storagePrefix()) {
-                    value = localStorage.getItem(storageLegacy + data.key);
-                }
             } catch(e) { /* ignore */ }
         }
         postToChannel(channel, {
@@ -972,18 +989,13 @@
         } catch(e) { /* ignore */ }
     }
 
-    // Under the legacy prefix too: left there, the key would be read back
-    // through the fallback once its new copy is gone.
     function handleStorageRemove(data) {
         if (!storageKey(data)) return;
         try {
-            var prefixes = storagePrefixes();
-            for (var p = 0; p < prefixes.length; p++) {
-                var name = prefixes[p] + data.key;
-                var existing = localStorage.getItem(name);
-                localStorage.removeItem(name);
-                if (existing !== null && storageUsed >= 0) storageUsed -= data.key.length + existing.length;
-            }
+            var name = storagePrefix() + data.key;
+            var existing = localStorage.getItem(name);
+            localStorage.removeItem(name);
+            if (existing !== null && storageUsed >= 0) storageUsed -= data.key.length + existing.length;
         } catch(e) { /* ignore */ }
     }
 

@@ -347,22 +347,86 @@ describe('shell storage proxy namespaces by app', () => {
     })
   })
 
-  it('reads a value a shell before the id kept under the path, and clears it on remove', async () => {
+  // Shells before the id kept an app's values under its path. They move to
+  // the id's prefix once the id is known, so a value the app only ever reads
+  // (a pinned chat, a hidden calendar) survives, and nothing is left behind
+  // under the old prefix for a later shell to lose.
+  it('moves the values a shell before the id kept under the path to the id', async () => {
     localStorage.setItem('app:feeds:collapsed', 'true')
+    localStorage.setItem('app:feeds:pinned', '["a","b"]')
     const shell = boot({ app: 'feeds-entity' })
-    expect(await read(shell, 'collapsed', 1)).toBe('true')
-
-    // The id's own value wins over the old one.
-    shell.send({ type: 'storage.set', key: 'collapsed', value: 'false' })
     await shell.settle()
-    expect(await read(shell, 'collapsed', 2)).toBe('false')
-
-    // A remove takes both, or the old value would come back through the
-    // fallback.
-    shell.send({ type: 'storage.remove', key: 'collapsed' })
-    await shell.settle()
+    expect(localStorage.getItem('app:feeds-entity:collapsed')).toBe('true')
+    expect(localStorage.getItem('app:feeds-entity:pinned')).toBe('["a","b"]')
     expect(localStorage.getItem('app:feeds:collapsed')).toBeNull()
-    expect(await read(shell, 'collapsed', 3)).toBeNull()
+    expect(localStorage.getItem('app:feeds:pinned')).toBeNull()
+    expect(await read(shell, 'collapsed', 1)).toBe('true')
+  })
+
+  it('keeps a value the id already holds over the one the path kept', async () => {
+    localStorage.setItem('app:feeds:collapsed', 'true')
+    localStorage.setItem('app:feeds-entity:collapsed', 'false')
+    const shell = boot({ app: 'feeds-entity' })
+    expect(await read(shell, 'collapsed', 1)).toBe('false')
+    // The superseded copy goes too: left there it would never be read.
+    expect(localStorage.getItem('app:feeds:collapsed')).toBeNull()
+  })
+
+  it("moves only this app's path keys, not another app's or the shell's", async () => {
+    localStorage.setItem('app:feedsx:view', 'theirs')
+    localStorage.setItem('app:settings:view', 'theirs')
+    localStorage.setItem('shell:sidebar', 'open')
+    localStorage.setItem('app:feeds:view', 'mine')
+    const shell = boot({ app: 'feeds-entity' })
+    await shell.settle()
+    expect(localStorage.getItem('app:feeds-entity:view')).toBe('mine')
+    expect(localStorage.getItem('app:feedsx:view')).toBe('theirs')
+    expect(localStorage.getItem('app:settings:view')).toBe('theirs')
+    expect(localStorage.getItem('shell:sidebar')).toBe('open')
+  })
+
+  it('answers a read made before the id with the value the path kept', async () => {
+    localStorage.setItem('app:feeds:collapsed', 'true')
+    let mint: (data: Record<string, unknown>) => void = () => {}
+    const shell = boot({
+      token: () =>
+        new Promise((resolve) => {
+          mint = resolve
+        }),
+    })
+    shell.send({ type: 'storage.get', id: 9, key: 'collapsed' })
+    await shell.settle()
+    mint({ app: 'feeds-entity', token: 'app-token' })
+    await shell.settle()
+    expect(shell.posted).toContainEqual({
+      type: 'storage.result',
+      id: 9,
+      value: 'true',
+    })
+  })
+
+  it('reads and removes under the id alone once the values have moved', async () => {
+    const shell = boot({ app: 'feeds-entity' })
+    await shell.settle()
+    // Written after the move, as a page that never loaded the moved app
+    // might: nothing reads the old prefix any more.
+    localStorage.setItem('app:feeds:stale', 'old')
+    expect(await read(shell, 'stale', 1)).toBeNull()
+    localStorage.setItem('app:feeds-entity:gone', 'x')
+    shell.send({ type: 'storage.remove', key: 'gone' })
+    shell.send({ type: 'storage.remove', key: 'stale' })
+    await shell.settle()
+    expect(localStorage.getItem('app:feeds-entity:gone')).toBeNull()
+    expect(localStorage.getItem('app:feeds:stale')).toBe('old')
+  })
+
+  it('keeps the values of an app whose id is its path where they are', async () => {
+    // A development app's id can be its directory name, so the two prefixes
+    // are one: a move would read every key as already held and delete it.
+    localStorage.setItem('app:feeds:view', 'grid')
+    const shell = boot({ app: 'feeds' })
+    expect(await read(shell, 'view', 1)).toBe('grid')
+    expect(localStorage.getItem('app:feeds:view')).toBe('grid')
   })
 
   it("does not read another app's value", async () => {
@@ -1894,12 +1958,36 @@ describe('shell storage proxy bounds each app', () => {
     expect(localStorage.getItem('app:feeds-entity:more')).toBeNull()
   })
 
-  it('counts what it held under the path before the id too, which it still reads', async () => {
+  it('counts what moved to the id from under the path', async () => {
     for (let i = 0; i < 4; i++) localStorage.setItem('app:feeds:old' + i, big)
     const shell = boot({ app: 'feeds-entity' })
     shell.send({ type: 'storage.set', key: 'more', value: big })
     await shell.settle()
+    expect(localStorage.getItem('app:feeds-entity:old3')).toBe(big)
     expect(localStorage.getItem('app:feeds-entity:more')).toBeNull()
+  })
+
+  it('counts what a later refresh moves to the id', async () => {
+    vi.useFakeTimers()
+    try {
+      const shell = boot({ app: 'feeds-entity' })
+      shell.send({ type: 'ready' })
+      await shell.settle() // the 10-minute refresh armed
+      for (let i = 0; i < 3; i++)
+        shell.send({ type: 'storage.set', key: 'k' + i, value: big })
+      await shell.settle()
+      // A shell from before the id, still open in another tab, writes under
+      // the path; the refresh's mint moves it after this shell has counted.
+      localStorage.setItem('app:feeds:late', big)
+      vi.advanceTimersByTime(10 * 60 * 1000)
+      await shell.settle()
+      expect(localStorage.getItem('app:feeds-entity:late')).toBe(big)
+      shell.send({ type: 'storage.set', key: 'more', value: big })
+      await shell.settle()
+      expect(localStorage.getItem('app:feeds-entity:more')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it("does not charge one app for another's keys", async () => {
