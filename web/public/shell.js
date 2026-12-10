@@ -2655,10 +2655,16 @@
     // holds (loader.js).
     var SHARED_FILE = /^\/menu\/assets\/shared\/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8}\.js$/;
 
+    // The fonts, by the same rule: every app's stylesheet takes them from
+    // lib/web's theme, so menu's own assets folder holds the same files under
+    // the same names, and the browser keeps one copy for every app. WOFF2
+    // only, directly in that folder, named as the build hashes them.
+    var SHARED_FONT = /^\/menu\/assets\/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8}\.woff2$/;
+
     function sharedFile(frame, url, method) {
         if (!url || url.origin !== window.location.origin || url.search !== '') return false;
         if (method !== 'GET' || frameApp(frame) === null) return false;
-        return SHARED_FILE.test(url.pathname);
+        return SHARED_FILE.test(url.pathname) || SHARED_FONT.test(url.pathname);
     }
 
     function sharedInit() {

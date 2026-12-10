@@ -1025,6 +1025,55 @@ describe('shell fetch: React’s shared files in menu’s assets', () => {
   })
 })
 
+// The fonts: menu's own copy of each, in its assets folder, which every app's
+// stylesheet names under the same file name.
+const FONT =
+  '/menu/assets/atkinson-hyperlegible-latin-400-normal-BrHNak5F.woff2'
+
+describe('shell fetch: the fonts in menu’s assets', () => {
+  it('carries one for another app’s frame, without the frame’s headers', async () => {
+    const shell = boot()
+    shell.send({
+      type: 'fetch',
+      id: 60,
+      url: FONT,
+      method: 'GET',
+      headers: [['Authorization', 'Bearer app-token']],
+    })
+    await shell.settle()
+    expect(shell.calls).toHaveLength(1)
+    const { url, init } = shell.calls[0]
+    expect(url).toBe('http://localhost:3000' + FONT)
+    // THE POINT: the frame's app token never reaches menu's path.
+    expect([...init.headers.keys()]).toEqual([])
+    expect(init.credentials).toBe('omit')
+    expect(init.redirect).toBe('manual')
+  })
+
+  it.each([
+    ['POST', 'POST', FONT],
+    ['a query', 'GET', FONT + '?x=1'],
+    ['a WOFF', 'GET', FONT.replace(/2$/, '')],
+    ['a TTF', 'GET', FONT.replace(/woff2$/, 'ttf')],
+    ['a name with no hash', 'GET', '/menu/assets/atkinson.woff2'],
+    ['a folder below', 'GET', '/menu/assets/files/face-B4cgimk2.woff2'],
+    ['the shared folder', 'GET', '/menu/assets/shared/face-B4cgimk2.woff2'],
+    ['another app’s folder', 'GET', '/chat/assets/face-B4cgimk2.woff2'],
+    ['a climb out', 'GET', '/menu/assets/../face-B4cgimk2.woff2'],
+    ['an encoded climb', 'GET', '/menu/assets/%2e%2e/face-B4cgimk2.woff2'],
+    ['an encoded slash', 'GET', '/menu/assets/x%2fface-B4cgimk2.woff2'],
+    ['another server', 'GET', 'https://evil.example' + FONT],
+  ])('refuses %s', async (_name, method, url) => {
+    const shell = boot()
+    shell.send({ type: 'fetch', id: 61, url, method, headers: [] })
+    await shell.settle()
+    expect(shell.calls).toHaveLength(0)
+    expect(shell.results()).toEqual([
+      { type: 'fetch.result', id: 61, refused: true },
+    ])
+  })
+})
+
 // A shared file menu does not have: an app built with other React files than
 // this menu's asks for it on every page view, so the shell asks the server
 // once and refuses it from then on.

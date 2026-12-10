@@ -15,7 +15,9 @@ import { describe, expect, it } from 'vitest'
 // (SHARED_FILE, public/shell.js). If any one of them drifts - menu's config
 // dropping shared: true, say - the shell has nothing to carry, every app
 // loads its own copy, and nothing fails: the sharing just stops. This holds
-// the four to the real files.
+// the four to the real files. The fonts follow the same four: MENU_FONTS,
+// the fonts menu's build writes from lib/web's theme, the same "assets"
+// action, and SHARED_FONT.
 
 const WEB = resolve(__dirname, '..')
 const SHELL = readFileSync(resolve(WEB, 'public/shell.js'), 'utf8')
@@ -29,9 +31,9 @@ const ASSETS = /"assets"\s*:\s*\{\s*"files"\s*:\s*"([^"]+)"/.exec(APP_JSON)?.[1]
 
 // The shell's own rule, read from its source: a renamed or reshaped rule
 // fails here rather than passing a copy of it.
-function sharedRule(): RegExp {
-  const found = /^\s*var SHARED_FILE = \/(.+)\/;$/m.exec(SHELL)
-  if (!found) throw new Error('shell.js declares no SHARED_FILE')
+function sharedRule(name = 'SHARED_FILE'): RegExp {
+  const found = new RegExp(`^\\s*var ${name} = \\/(.+)\\/;$`, 'm').exec(SHELL)
+  if (!found) throw new Error(`shell.js declares no ${name}`)
   return new RegExp(found[1])
 }
 
@@ -43,7 +45,7 @@ function sharedRule(): RegExp {
 const HOSTED = `
 import path from 'node:path'
 import { build } from 'vite'
-import { MENU_SHARED } from '@mochi/web/vite'
+import { MENU_FONTS, MENU_SHARED } from '@mochi/web/vite'
 let outDir = ''
 const result = await build({
   root: process.cwd(),
@@ -62,9 +64,13 @@ const result = await build({
 const output = (Array.isArray(result) ? result[0] : result).output
 process.stdout.write(JSON.stringify({
   folder: MENU_SHARED,
+  fontFolder: MENU_FONTS,
   outDir,
   files: output
     .filter((item) => item.type === 'asset' && /\\/shared\\/[^/]+\\.js$/.test(item.fileName))
+    .map((item) => item.fileName),
+  fonts: output
+    .filter((item) => item.type === 'asset' && item.fileName.endsWith('.woff2'))
     .map((item) => item.fileName),
 }))
 `
@@ -78,7 +84,13 @@ describe('React’s shared files: apps, menu’s build, the server and the shell
         env: { ...process.env, BUILD_LOCALES: 'en' },
         timeout: 120_000,
       })
-    ) as { folder: string; outDir: string; files: string[] }
+    ) as {
+      folder: string
+      fontFolder: string
+      outDir: string
+      files: string[]
+      fonts: string[]
+    }
     const rule = sharedRule()
     expect(PATH).toBeDefined()
     expect(ASSETS).toBeDefined()
@@ -97,6 +109,25 @@ describe('React’s shared files: apps, menu’s build, the server and the shell
       )
       // ...and the shell carries it.
       expect(rule.test(hosted.folder + name)).toBe(true)
+    }
+
+    // The fonts, the same way: menu's build writes the theme's fonts, which
+    // every app asks for at MENU_FONTS before its own copy.
+    const fonts = sharedRule('SHARED_FONT')
+    expect(hosted.fonts.length).toBeGreaterThanOrEqual(1)
+    expect(hosted.fontFolder.startsWith(action)).toBe(true)
+    for (const file of hosted.fonts) {
+      const name = posix.basename(file)
+      expect(resolve(hosted.outDir, file)).toBe(
+        resolve(
+          WEB,
+          '..',
+          ASSETS!,
+          hosted.fontFolder.slice(action.length),
+          name
+        )
+      )
+      expect(fonts.test(hosted.fontFolder + name)).toBe(true)
     }
   }, 150_000)
 })
