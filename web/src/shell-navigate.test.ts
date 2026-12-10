@@ -2949,7 +2949,7 @@ describe('shell domain route: per frame, from its own mint', () => {
     const shell = boot({ path: '/feeds/a%20post?x=1#y' })
     expect(shell.tokenBodies[0]).toEqual({
       app: 'feeds',
-      path: '/feeds/a post',
+      path: '/feeds/a%20post',
     })
 
     shell.send({ type: 'navigate-external', url: '/people/someone?tab=2' })
@@ -2957,6 +2957,14 @@ describe('shell domain route: per frame, from its own mint', () => {
     expect(shell.tokenBodies[1]).toEqual({
       app: 'people',
       path: '/people/someone',
+    })
+  })
+
+  it('names the path escaped, as core routes it: an encoded slash or percent stays in its segment', () => {
+    const shell = boot({ path: '/feeds/a%2Fb/100%25' })
+    expect(shell.tokenBodies[0]).toEqual({
+      app: 'feeds',
+      path: '/feeds/a%2Fb/100%25',
     })
   })
 

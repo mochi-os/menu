@@ -1309,15 +1309,15 @@
     }
 
     // The address a frame was made for as core routes a request for it: the
-    // path alone, decoded, for the domain route /_/token resolves (fetchToken).
+    // path alone, escaped as the browser sends it, for the domain route
+    // /_/token resolves (fetchToken). Decoded, an encoded slash in a segment
+    // would read as a separator, which core's routing never takes it for.
     function frameAddress(frame) {
-        var path;
         try {
-            path = new URL(stripShell(frame.getAttribute('src') || ''), window.location.href).pathname;
+            return new URL(stripShell(frame.getAttribute('src') || ''), window.location.href).pathname;
         } catch (e) {
             return '';
         }
-        try { return decodeURIComponent(path); } catch (e) { return path; }
     }
 
     // The page in this frame has gone. Its requests end now, before the next
