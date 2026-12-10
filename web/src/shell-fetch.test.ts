@@ -968,6 +968,25 @@ describe('shell fetch: React’s shared files in menu’s assets', () => {
     expect(shell.results()[0]).toMatchObject({ id: 40, status: 201 })
   })
 
+  it('carries the shared stylesheet, without the frame’s headers', async () => {
+    const shell = boot()
+    const sheet = '/menu/assets/shared/theme-YM96Qtn-.css'
+    shell.send({
+      type: 'fetch',
+      id: 44,
+      url: sheet,
+      method: 'GET',
+      headers: [['Authorization', 'Bearer app-token']],
+    })
+    await shell.settle()
+    expect(shell.calls).toHaveLength(1)
+    const { url, init } = shell.calls[0]
+    expect(url).toBe('http://localhost:3000' + sheet)
+    // THE POINT: carried, and the frame's app token never reaches menu's path.
+    expect([...init.headers.keys()]).toEqual([])
+    expect(init.credentials).toBe('omit')
+  })
+
   it('carries one for the root app’s frame', async () => {
     const shell = boot(undefined, '/')
     shell.send({
@@ -985,7 +1004,8 @@ describe('shell fetch: React’s shared files in menu’s assets', () => {
     ['POST', 'POST', SHARED],
     ['HEAD', 'HEAD', SHARED],
     ['a query', 'GET', SHARED + '?x=1'],
-    ['a stylesheet', 'GET', '/menu/assets/shared/react-B4cgimk2.css'],
+    ['a source map', 'GET', '/menu/assets/shared/react-B4cgimk2.js.map'],
+    ['a font', 'GET', '/menu/assets/shared/react-B4cgimk2.woff2'],
     ['a name with no hash', 'GET', '/menu/assets/shared/react.js'],
     ['a hash too short', 'GET', '/menu/assets/shared/react-B4cgimk.js'],
     ['a folder below', 'GET', '/menu/assets/shared/x/react-B4cgimk2.js'],

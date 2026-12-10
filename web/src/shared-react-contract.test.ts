@@ -67,7 +67,7 @@ process.stdout.write(JSON.stringify({
   fontFolder: MENU_FONTS,
   outDir,
   files: output
-    .filter((item) => item.type === 'asset' && /\\/shared\\/[^/]+\\.js$/.test(item.fileName))
+    .filter((item) => item.type === 'asset' && /\\/shared\\/[^/]+\\.(js|css)$/.test(item.fileName))
     .map((item) => item.fileName),
   fonts: output
     .filter((item) => item.type === 'asset' && item.fileName.endsWith('.woff2'))
@@ -98,6 +98,10 @@ describe('React’s shared files: apps, menu’s build, the server and the shell
     // THE POINT, first: menu's real build hosts them at all - the four
     // entries and the chunks they share.
     expect(hosted.files.length).toBeGreaterThanOrEqual(4)
+    // ...and the stylesheet every framed app shares.
+    expect(
+      hosted.files.some((file) => /\/theme-[\w-]{8}\.css$/.test(file))
+    ).toBe(true)
     // The address an app asks for lies under menu's "assets" action...
     const action = `/${PATH}/assets/`
     expect(hosted.folder.startsWith(action)).toBe(true)

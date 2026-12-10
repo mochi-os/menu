@@ -2643,9 +2643,10 @@
         return rootPath(url.pathname);
     }
 
-    // React's shared files (lib/web, shared-react.js): every app's build carries
-    // the same fixed files, and the copy in menu's assets is the one the
-    // browser keeps for all of them, so any app's frame may have it carried.
+    // React's shared files (lib/web, shared-react.js), and the stylesheet every
+    // framed app shares (shared-style.js): every app's build carries the same
+    // fixed files, and the copy in menu's assets is the one the browser keeps
+    // for all of them, so any app's frame may have it carried.
     // One folder of menu's, by GET, a name of the shape the build gives the
     // files and nothing else: no query, and no '%', '.' or '/' past the folder
     // that the server could read as another path. They are public static
@@ -2653,7 +2654,7 @@
     // never reaches menu's path - and, as every carried request, no cookies.
     // The frame runs a file only when its bytes are the ones its own build
     // holds (loader.js).
-    var SHARED_FILE = /^\/menu\/assets\/shared\/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8}\.js$/;
+    var SHARED_FILE = /^\/menu\/assets\/shared\/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8}\.(?:js|css)$/;
 
     // The fonts, by the same rule: every app's stylesheet takes them from
     // lib/web's theme, so menu's own assets folder holds the same files under
