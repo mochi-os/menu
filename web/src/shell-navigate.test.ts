@@ -2949,14 +2949,14 @@ describe('shell domain route: per frame, from its own mint', () => {
     const shell = boot({ path: '/feeds/a%20post?x=1#y' })
     expect(shell.tokenBodies[0]).toEqual({
       app: 'feeds',
-      path: '/feeds/a%20post',
+      address: '/feeds/a%20post',
     })
 
     shell.send({ type: 'navigate-external', url: '/people/someone?tab=2' })
     await shell.settle()
     expect(shell.tokenBodies[1]).toEqual({
       app: 'people',
-      path: '/people/someone',
+      address: '/people/someone',
     })
   })
 
@@ -2964,8 +2964,28 @@ describe('shell domain route: per frame, from its own mint', () => {
     const shell = boot({ path: '/feeds/a%2Fb/100%25' })
     expect(shell.tokenBodies[0]).toEqual({
       app: 'feeds',
-      path: '/feeds/a%2Fb/100%25',
+      address: '/feeds/a%2Fb/100%25',
     })
+  })
+
+  it('names the frame’s address in the refresh as in its first mint', async () => {
+    vi.useFakeTimers()
+    try {
+      const shell = boot({ path: '/feeds%2Fx/post' })
+      shell.send({ type: 'ready' })
+      await shell.settle() // init delivered; the refresh armed
+      const first = shell.tokenBodies.length
+
+      vi.advanceTimersByTime(10 * 60 * 1000)
+      await shell.settle()
+      // THE POINT: a refresh naming the segment alone is answered for the
+      // app it names, which a domain route at /feeds/x may not serve.
+      expect(shell.tokenBodies.slice(first)).toEqual([
+        { app: 'feeds%2Fx', address: '/feeds%2Fx/post' },
+      ])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('gives the frame no route where its mint says none serves it', async () => {

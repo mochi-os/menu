@@ -691,14 +691,15 @@
 
     // --- Token management ---
 
-    // The token for appName's page. path, the frame's own address, asks core
-    // for the domain route serving it as well (the answer's domain, null
+    // The token for appName's page. address, the frame's own address as the
+    // browser sends it (frameAddress), names the app core routes it to, and
+    // asks for the domain route serving it as well (the answer's domain, null
     // where none does): per frame, as the page the shell first loaded on says
-    // nothing of the path the user has moved to since. A refresh names none.
-    function fetchToken(appName, path) {
+    // nothing of the path the user has moved to since.
+    function fetchToken(appName, address) {
         var epoch = navigationEpoch;
         var body = { app: appName };
-        if (typeof path === 'string' && path.charAt(0) === '/') body.path = path;
+        if (typeof address === 'string' && address.charAt(0) === '/') body.address = address;
         return fetch('/_/token', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -741,7 +742,9 @@
             var frame = iframe;
             if (!frame) return;
             var page = frameState(frame).page;
-            fetchToken(appName).then(function(data) {
+            // Asked for the frame's address, as its first token was: the
+            // segment alone can name another app than the route serving it.
+            fetchToken(appName, frameAddress(frame)).then(function(data) {
                 // Navigated while the fetch was in flight: this token belongs
                 // to the previous app, and the current iframe must not see it.
                 if (epoch !== navigationEpoch) return;
