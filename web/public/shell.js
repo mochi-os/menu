@@ -14,9 +14,14 @@
     var shellConfig = null; // populated by /_/shell fetch
     var currentAppPath = getAppNameFromPath(framePath(window.location.pathname));
     // Server-resolved entity id of the loaded app, set by fetchToken; null
-    // until the first token resolves and during cross-app navigation.
-    // Permission checks and the app's localStorage namespace key on this.
+    // until the first token resolves and during any navigation that replaces
+    // the frame (enterApp, swapPage). Permission checks and the app's
+    // localStorage namespace key on this.
     var currentAppEntity = null;
+    // The id the last mint installed. Unlike currentAppEntity it survives a
+    // swap under one first segment, where nested routes can put another app,
+    // so the installer can tell when the page now loaded is another app's.
+    var lastAppEntity = null;
 
     // Entries the shell itself pushed. navigate-back may not pop past them.
     var shellHistoryDepth = 0;
@@ -125,9 +130,9 @@
     watchFrame(iframe);
     container.appendChild(iframe);
     var tokenRefreshTimer = null;
-    // Incremented on every cross-app navigation; token fetches and refresh
-    // timers capture it and bail when it has moved, since a late response names
-    // the previous app.
+    // Incremented on every navigation that replaces the frame (enterApp,
+    // swapPage); token fetches and refresh timers capture it and bail when it
+    // has moved, since a late response names the previous page's app.
     var navigationEpoch = 0;
     var navigating = false; // true during cross-app navigation (completeTransition clears it)
     var progressBar = document.getElementById('shell-progress');
@@ -716,6 +721,19 @@
             // the mounted app's identity for every permission gate.
             if (data.app && epoch === navigationEpoch && appName === currentAppPath) {
                 if (currentAppEntity !== data.app) storageUsed = -1;
+                // Another app under the same first segment (swapPage): what
+                // the page before posted is not this app's, as enterApp
+                // drops it when the segment changes. The theme is replayed
+                // into this page's init, which waits for this mint; a title
+                // this page has already posted stays.
+                if (lastAppEntity !== null && lastAppEntity !== data.app) {
+                    themeFromRoot();
+                    if (iframe && !frameState(iframe).titled) {
+                        baseTitle = 'Mochi';
+                        updateTitle();
+                    }
+                }
+                lastAppEntity = data.app;
                 currentAppEntity = data.app;
                 // Expose for menu app (e.g. subscribe-notifications needs entity ID)
                 setShellAppId(data.app);
@@ -1520,7 +1538,7 @@
             enterApp(reported.app, reported.path);
         } else {
             if (!navigating) showProgress();
-            swapIframe(reported.path);
+            swapPage(reported.path);
         }
         frameTries.set(iframe, tries + 1);
     }
@@ -1554,7 +1572,7 @@
             return;
         }
         showProgress();
-        swapIframe(here);
+        swapPage(here);
     }
 
     // A frame being removed takes its requests with it, as its own would go,
@@ -2808,8 +2826,24 @@
             // duplicate entry over the one just made.
             lastNavigatedPath = target.path;
             showProgress();
-            swapIframe(target.path);
+            swapPage(target.path);
         }
+    }
+
+    // Load path, under the first segment the shell holds, in a new frame. The
+    // segment does not settle the app: on a routed host nested routes can put
+    // another app under it, so the page that loads may be another app's. Its
+    // identity is cleared until its own mint names it, as enterApp clears it:
+    // storage requests wait, and the permission, microphone and camera gates
+    // refuse. The epoch moves so a mint or refresh still out for the page
+    // before cannot install that page's id over the new one.
+    function swapPage(path) {
+        navigationEpoch++;
+        currentAppEntity = null;
+        setShellAppId(null);
+        storageSelect(currentAppPath);
+        swapIframe(path);
+        scheduleTokenRefresh(currentAppPath);
     }
 
     // Enter newApp, loading path - which the top URL already shows - in a new
@@ -2889,7 +2923,7 @@
             // Same app — reload iframe at the new path
             // (pushState/replaceState don't work in sandboxed iframes with opaque origins)
             showProgress();
-            swapIframe(path);
+            swapPage(path);
         }
     });
 
@@ -3142,6 +3176,8 @@
                 if (typeof data.title === 'string' && data.title) {
                     baseTitle = data.title.slice(0, TITLE_MAXIMUM);
                     updateTitle();
+                    // Kept when the mint later finds another app here.
+                    frameState(iframe).titled = true;
                 }
                 break;
 

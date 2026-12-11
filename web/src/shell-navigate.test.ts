@@ -33,7 +33,12 @@ function boot(
   options: {
     app?: string | null
     granted?: boolean
-    token?: (app: string) => Promise<Record<string, unknown>>
+    // Given the request's app and its whole body, whose address names the
+    // frame the mint is for.
+    token?: (
+      app: string,
+      body: Record<string, unknown>
+    ) => Promise<Record<string, unknown>>
     path?: string
     // What /_/shell answers, asked at each request: null fails the request,
     // and a promise holds it until the test settles it.
@@ -73,9 +78,11 @@ function boot(
       }
       if (String(url).indexOf('/_/token') >= 0) {
         let bodyApp: string | null = null
+        let asked: Record<string, unknown> = {}
         try {
           const body = JSON.parse(init?.body ?? '{}')
           tokenBodies.push(body)
+          asked = body
           bodyApp = body.app ?? null
         } catch {
           bodyApp = null
@@ -84,7 +91,7 @@ function boot(
         // A token handler lets a test hold responses and release them out of
         // order — the ordering IS what the navigation-race tests exercise.
         if (options.token) {
-          return options.token(bodyApp ?? '').then((data) => ({
+          return options.token(bodyApp ?? '', asked).then((data) => ({
             ok: true,
             json: () => Promise.resolve(data),
           }))
@@ -3469,5 +3476,186 @@ describe('shell leave guard: the page cannot move the top while it is asked', ()
     await shell.settle()
     expect(shell.path()).toBe('/v/')
     expect(shell.current().dataset.app).toBe('v')
+  })
+})
+
+// The first segment does not settle the app: on a routed host nested routes
+// can put another app under the segment the shell holds, so a swap within it
+// may load another app's page, whose own mint alone names it.
+describe('shell: a swap under one first segment may load another app', () => {
+  beforeEach(() => {
+    delete (window as unknown as { __mochi_shell?: unknown }).__mochi_shell
+  })
+  afterEach(() => {
+    vi.restoreAllMocks()
+    localStorage.clear()
+  })
+
+  const NESTED = '/feeds/nested/'
+  const owner = (address: string) =>
+    address.startsWith(NESTED) ? 'nested-entity' : 'feeds-entity'
+
+  // Every mint held by the address it names, answered for the app routed
+  // there in the order the test chooses.
+  function heldMints() {
+    const pending: {
+      address: string
+      resolve: (data: Record<string, unknown>) => void
+    }[] = []
+    const token = (_app: string, body: Record<string, unknown>) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        pending.push({ address: String(body.address ?? ''), resolve })
+      })
+    const release = (address: string) => {
+      const index = pending.findIndex((p) => p.address === address)
+      if (index < 0) throw new Error('no pending mint for ' + address)
+      pending.splice(index, 1)[0].resolve({
+        app: owner(address),
+        token: owner(address) + '-token',
+      })
+    }
+    return { token, release }
+  }
+
+  const current = () =>
+    document.getElementById('app-frame') as HTMLIFrameElement
+  const sendFromCurrent = (data: Record<string, unknown>) => {
+    const event = new MessageEvent('message', { data })
+    Object.defineProperty(event, 'source', { value: current().contentWindow })
+    window.dispatchEvent(event)
+  }
+
+  it('names no app from the swap until the new page’s own mint answers', async () => {
+    const mints = heldMints()
+    const shell = boot({ token: mints.token })
+    mints.release('/feeds/')
+    await shell.settle()
+    expect(shellAppId()).toBe('feeds-entity')
+
+    shell.send({ type: 'navigate-external', url: '/feeds/nested/page' })
+    expect(current()).not.toBe(shell.iframe)
+    // THE POINT: the permission, microphone and camera gates read this, and
+    // the page now loading may be another app's.
+    expect(shellAppId()).toBeNull()
+    await shell.settle()
+    expect(shellAppId()).toBeNull()
+
+    mints.release('/feeds/nested/page')
+    await shell.settle()
+    expect(shellAppId()).toBe('nested-entity')
+  })
+
+  it('keeps the new page’s id when the page before’s mint answers last', async () => {
+    const mints = heldMints()
+    const shell = boot({ token: mints.token })
+    // The first page's mint is still out as the swap is made.
+    shell.send({ type: 'navigate-external', url: '/feeds/nested/page' })
+    await shell.settle()
+    mints.release('/feeds/nested/page')
+    await shell.settle()
+    expect(shellAppId()).toBe('nested-entity')
+
+    mints.release('/feeds/')
+    await shell.settle()
+    expect(shellAppId()).toBe('nested-entity')
+  })
+
+  it('holds the new page’s storage read until its own id is known', async () => {
+    localStorage.setItem('app:feeds-entity:view', 'grid')
+    const frames = watch_frames()
+    const mints = heldMints()
+    const shell = boot({ token: mints.token })
+    mints.release('/feeds/')
+    await shell.settle()
+
+    shell.send({ type: 'navigate-external', url: '/feeds/nested/page' })
+    await shell.settle()
+    sendFromCurrent({ type: 'storage.get', id: 9, key: 'view' })
+    await shell.settle()
+    const results = () =>
+      frames[1].messages.filter((m) => m.type === 'storage.result')
+    // Never from the keys of the app the page before belonged to.
+    expect(results()).toEqual([])
+
+    mints.release('/feeds/nested/page')
+    await shell.settle()
+    expect(results()).toEqual([{ type: 'storage.result', id: 9, value: null }])
+  })
+
+  it('does not let the page before fill the queue the next page waits in', async () => {
+    const frames = watch_frames()
+    const mints = heldMints()
+    const shell = boot({ token: mints.token })
+    mints.release('/feeds/')
+    await shell.settle()
+
+    shell.send({ type: 'navigate-external', url: '/feeds/nested/page' })
+    await shell.settle()
+    for (let id = 0; id < 100; id++) {
+      sendFromCurrent({ type: 'storage.get', id, key: 'view' })
+    }
+    sendFromCurrent({ type: 'navigate-external', url: '/feeds/other' })
+    await shell.settle()
+    sendFromCurrent({ type: 'storage.get', id: 500, key: 'view' })
+    await shell.settle()
+
+    mints.release('/feeds/other')
+    await shell.settle()
+    expect(
+      frames[2].messages.filter((m) => m.type === 'storage.result')
+    ).toEqual([{ type: 'storage.result', id: 500, value: null }])
+  })
+
+  it('replays the page before’s theme into the next init only for the same app', async () => {
+    const frames = watch_frames()
+    const shell = boot({
+      token: async (_app, body) => ({
+        app: owner(String(body.address ?? '')),
+        token: 't',
+      }),
+    })
+    shell.send({ type: 'ready', path: '/feeds/' })
+    await shell.settle()
+    const theme = { hue: '200', chroma: '0.1', background: '', hueBg: '' }
+    shell.send({ type: 'color-theme-set', colorTheme: theme })
+    await shell.settle()
+    const initOf = (index: number) =>
+      frames[index].messages.find((m) => m.type === 'init')
+
+    shell.send({ type: 'navigate-external', url: '/feeds/other' })
+    await shell.settle()
+    sendFromCurrent({ type: 'ready', path: '/feeds/other' })
+    await shell.settle()
+    expect(initOf(1)?.colorTheme).toEqual(theme)
+
+    sendFromCurrent({ type: 'navigate-external', url: '/feeds/nested/page' })
+    await shell.settle()
+    sendFromCurrent({ type: 'ready', path: '/feeds/nested/page' })
+    await shell.settle()
+    expect(initOf(2)).toBeDefined()
+    expect(initOf(2)?.colorTheme).not.toEqual(theme)
+  })
+
+  it('drops the page before’s title for another app’s page, unless that page has named itself', async () => {
+    const mints = heldMints()
+    const shell = boot({ token: mints.token })
+    mints.release('/feeds/')
+    await shell.settle()
+    shell.send({ type: 'title', title: 'Feeds page' })
+    expect(document.title).toBe('Feeds page')
+
+    shell.send({ type: 'navigate-external', url: '/feeds/nested/page' })
+    await shell.settle()
+    mints.release('/feeds/nested/page')
+    await shell.settle()
+    expect(document.title).toBe('Mochi')
+
+    // Back to feeds, whose page names itself before its mint answers.
+    sendFromCurrent({ type: 'navigate-external', url: '/feeds/again' })
+    await shell.settle()
+    sendFromCurrent({ type: 'title', title: 'Feeds again' })
+    mints.release('/feeds/again')
+    await shell.settle()
+    expect(document.title).toBe('Feeds again')
   })
 })
