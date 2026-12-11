@@ -5,6 +5,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, it, expect, vi, afterEach } from 'vitest'
+import { frameShim } from './test/frame-shim'
 
 // The fetch bridge: the shell makes an app frame's requests, from the server's
 // own origin, so they need no CORS preflight. Loaded as source, as in
@@ -85,6 +86,7 @@ function boot(respond?: (call: Call) => Promise<unknown>, path = '/feeds/') {
 }
 
 afterEach(() => {
+  frameShim.enabled = true
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
   window.history.replaceState({}, '', '/')
@@ -736,6 +738,59 @@ describe('shell fetch: ends with the frame’s say-so', () => {
     expect(signal.aborted).toBe(true)
   })
 
+  // A page reloading itself in its frame (page-load recovery, a granted
+  // permission) asks for its scripts as it parses, before the frame's load,
+  // and Chrome delivers the 'leaving' of the page before with no source.
+  it('tells the page now in the frame which requests the load ended, and answers one asked again', async () => {
+    let asked = 0
+    const shell = boot(() =>
+      asked++ === 0
+        ? new Promise(() => {})
+        : Promise.resolve(new Response('', { status: 200 }))
+    )
+    shell.iframe.dispatchEvent(new Event('load'))
+    const ask = {
+      type: 'fetch',
+      id: 'a1',
+      url: '/feeds/assets/index-a.js',
+      method: 'GET',
+      headers: [],
+    }
+    shell.send(ask)
+    await shell.settle()
+    const signal = shell.calls[0].init.signal as AbortSignal
+
+    shell.iframe.dispatchEvent(new Event('load'))
+    expect(signal.aborted).toBe(true)
+    // THE POINT: told at once, the page asks again rather than waiting out
+    // its loader's minute.
+    expect(shell.posted.map((p) => p.message)).toContainEqual({
+      type: 'fetch.ended',
+      ids: ['a1'],
+    })
+
+    shell.send(ask)
+    await shell.settle()
+    expect(shell.results()).toMatchObject([{ id: 'a1', status: 200 }])
+  })
+
+  it('tells nothing of requests ended as a page says it is leaving', async () => {
+    const shell = boot(() => new Promise(() => {}))
+    shell.send({
+      type: 'fetch',
+      id: 'a2',
+      url: '/feeds/-/slow',
+      method: 'GET',
+      headers: [],
+    })
+    await shell.settle()
+    shell.send({ type: 'leaving' })
+    expect((shell.calls[0].init.signal as AbortSignal).aborted).toBe(true)
+    expect(
+      shell.posted.filter((p) => p.message.type === 'fetch.ended')
+    ).toEqual([])
+  })
+
   it('tells the frame the bridge is there', async () => {
     const shell = boot()
     shell.send({ type: 'ready' })
@@ -836,6 +891,27 @@ describe('shell fetch: a page’s own channel', () => {
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(heard).toEqual([])
     expect(shell.results()).toEqual([])
+  })
+
+  it('names no request the load ended on a page’s channel', async () => {
+    const shell = boot(() => new Promise(() => {}))
+    shell.iframe.dispatchEvent(new Event('load'))
+    const { port } = offer(shell)
+    port.postMessage({
+      type: 'fetch',
+      id: 28,
+      url: '/feeds/-/slow',
+      method: 'GET',
+      headers: [],
+    })
+    await vi.waitFor(() => expect(shell.calls).toHaveLength(1))
+    shell.iframe.dispatchEvent(new Event('load'))
+    expect((shell.calls[0].init.signal as AbortSignal).aborted).toBe(true)
+    // The channel went with its page: the page now in the frame asked
+    // nothing on it.
+    expect(
+      shell.posted.filter((p) => p.message.type === 'fetch.ended')
+    ).toEqual([])
   })
 
   it('answers nothing to the frame’s window for a page that has left', async () => {

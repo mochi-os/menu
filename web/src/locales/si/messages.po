@@ -43,6 +43,7 @@ msgstr "(ඔබ)"
 #: ../../../lib/web/src/components/entity/entity-board-container.tsx
 #: ../../../lib/web/src/components/entity/entity-board-container.tsx
 #: ../../../lib/web/src/components/entity/entity-board-container.tsx
+#: ../../../lib/web/src/components/entity/entity-board-container.tsx
 #: ../../../lib/web/src/components/entity/entity-tree-view.tsx
 msgid "[not set]"
 msgstr "[සකසා නැත]"
@@ -57,7 +58,7 @@ msgstr "{0, plural, one {ගොනු #ක් වෙනස් විය} other {
 msgid "{0, plural, one {# result} other {# results}}"
 msgstr "{0, plural, one {# ප්‍රතිඵලය} other {# ප්‍රතිඵල}}"
 
-#. placeholder {0}: displayInfo.count
+#. placeholder {0}: displayInfo.rest
 #. placeholder {0}: selectedIds.length
 #. placeholder {0}: unknownIds.length
 #: ../../../lib/web/src/components/person-picker.tsx
@@ -91,10 +92,6 @@ msgstr "{count, plural, one {#සති} other {#සති}}"
 #: ../../../lib/web/src/components/calendar/tooltip.ts
 msgid "{day}, {from} to {to}"
 msgstr "{day}, {from} සිට {to} දක්වා"
-
-#: ../../../lib/web/src/components/ui/create-entity-dialog.tsx
-msgid "{entityLabel} name"
-msgstr "{entityLabel} නම"
 
 #: ../../../lib/web/src/components/calendar/time-grid.tsx
 #: ../../../lib/web/src/components/calendar/time-grid.tsx
@@ -259,13 +256,14 @@ msgstr "මුළු දිනය"
 msgid "Allow"
 msgstr "ඉඩ දෙන්න"
 
-#: ../../../lib/web/src/components/ui/create-entity-dialog.tsx
-msgid "Allow anyone to search for {entityLabel}"
-msgstr "ඕනෑම කෙනෙකුට {entityLabel} සෙවීමට ඉඩ දෙන්න"
-
 #: ../../../lib/web/src/components/entity/entity-field-dialog.tsx
 msgid "Allow sort by"
 msgstr "මෙයින් වර්ග කිරීමට අවසර දෙන්න"
+
+#: ../../../lib/web/src/components/colour-picker.tsx
+msgctxt "colour"
+msgid "Amber"
+msgstr "ඇම්බර්"
 
 #: ../../../lib/web/src/lib/api-response-interceptors.ts
 msgid "An error occurred"
@@ -385,10 +383,18 @@ msgstr "බැනරය යාවත්කාලීන කළා"
 msgid "Binary file not shown"
 msgstr "ද්විමය ගොනුව නොපෙන්වයි"
 
-#: ../../../lib/web/src/components/member-list.tsx
+#: ../../../lib/web/src/components/colour-picker.tsx
+msgctxt "colour"
+msgid "Black"
+msgstr "කළු"
+
 #: ../../../lib/web/src/components/member-list.tsx
 msgid "Block {name}"
 msgstr "{name} අවහිර කරන්න"
+
+#: ../../../lib/web/src/components/member-list.tsx
+msgid "Block member"
+msgstr "සාමාජිකයා අවහිර කරන්න"
 
 #: ../../../lib/web/src/components/entity/entity-activity-list.tsx
 #: ../../../lib/web/src/components/entity/entity-object-links.tsx
@@ -405,6 +411,11 @@ msgstr "විශ්වාස නොකළ සබැඳියකට සංචා
 #: ../../../lib/web/src/components/entity/entity-object-links.tsx
 msgid "Blocks"
 msgstr "අවහිර කරයි"
+
+#: ../../../lib/web/src/components/colour-picker.tsx
+msgctxt "colour"
+msgid "Blue"
+msgstr "නිල්"
 
 #: ../../../lib/web/src/components/entity/entity-view-sheet.tsx
 msgid "Board"
@@ -526,9 +537,15 @@ msgstr "වේලාවක් තෝරන්න"
 msgid "Choose language"
 msgstr "භාෂාව තෝරන්න"
 
+#: ../../../lib/web/src/components/entity/entity-tree-view.tsx
+#: ../../../lib/web/src/components/entity/entity-view-sheet.tsx
+msgid "Class"
+msgstr "පංතිය"
+
 #: ../../../lib/web/src/components/banner-section.tsx
 #: ../../../lib/web/src/components/colour-picker.tsx
 #: ../../../lib/web/src/components/colour-picker.tsx
+#: ../../../lib/web/src/components/person-picker.tsx
 #: ../../../lib/web/src/components/person-picker.tsx
 #: ../../../lib/web/src/components/travelling-picker.tsx
 #: ../../../lib/web/src/components/travelling-picker.tsx
@@ -536,10 +553,6 @@ msgstr "භාෂාව තෝරන්න"
 #: ../../../lib/web/src/components/travelling-picker.tsx
 msgid "Clear"
 msgstr "හිස් කරන්න"
-
-#: ../../../lib/web/src/components/filter-bar.tsx
-msgid "Clear all"
-msgstr "සියල්ල හිස් කරන්න"
 
 #: ../../../lib/web/src/components/search-input.tsx
 msgid "Clear search"
@@ -557,15 +570,11 @@ msgstr "වසන්න"
 
 #: ../../../lib/web/src/components/layout/app-sidebar.tsx
 #: ../../../lib/web/src/components/layout/app-sidebar.tsx
+#: ../../../lib/web/src/components/layout/top-bar.tsx
 #: src/shell-menu.tsx
 #: src/shell-menu.tsx
 msgid "Close navigation"
 msgstr "සංචාලනය වසන්න"
-
-#: ../../../lib/web/src/components/layout/right-panel.tsx
-#: ../../../lib/web/src/components/layout/right-panel.tsx
-msgid "Close panel"
-msgstr "පැනලය වසන්න"
 
 #: ../../../lib/web/src/components/entity/keyboard-shortcuts-help.tsx
 msgid "Close panel / cancel"
@@ -658,10 +667,6 @@ msgstr "අන්තර්ගතය හමු නොවීය."
 msgid "Content not modified"
 msgstr "අන්තර්ගතය වෙනස් කර නැත"
 
-#: ../../../lib/web/src/components/layout/right-panel.tsx
-msgid "Contextual information and details."
-msgstr "සන්දර්භීය තොරතුරු සහ විස්තර."
-
 #: ../../../lib/web/src/components/responsive-confirm-dialog.tsx
 msgid "Continue"
 msgstr "ඉදිරියට"
@@ -683,6 +688,7 @@ msgid "Copied"
 msgstr "පිටපත් කළා"
 
 #: ../../../lib/web/src/components/comment-share-button.tsx
+#: ../../../lib/web/src/components/share-menu.tsx
 #: ../../../lib/web/src/components/ui/copy-button.tsx
 msgid "Copied to clipboard"
 msgstr "ක්ලිප්බෝඩ් වෙත පිටපත් කරන ලදී"
@@ -726,10 +732,6 @@ msgstr "එම ගිණුම සමඟ සත්‍යාපනය කළ න�
 msgid "Create"
 msgstr "නිර්මාණය කරන්න"
 
-#: ../../../lib/web/src/components/ui/create-entity-dialog.tsx
-msgid "Create {entityLabel}"
-msgstr "{entityLabel} සාදන්න"
-
 #: ../../../lib/web/src/components/entity/keyboard-shortcuts-help.tsx
 msgid "Create new item"
 msgstr "නව අයිතමයක් නිර්මාණය කරන්න"
@@ -744,14 +746,15 @@ msgstr "නිර්මාණය කරන ලදී"
 msgid "Created {field}"
 msgstr "{field} සාදන ලදී"
 
-#: ../../../lib/web/src/components/map-view.tsx
-msgid "Current location"
-msgstr "වත්මන් ස්ථානය"
-
 #: ../../../lib/web/src/components/ai-prompts-editor.tsx
 #: ../../../lib/web/src/components/colour-picker.tsx
 msgid "Custom"
 msgstr "අභිරුචි"
+
+#: ../../../lib/web/src/components/colour-picker.tsx
+msgctxt "colour"
+msgid "Cyan"
+msgstr "සයන්"
 
 #: ../../../lib/web/src/lib/preference-utils.ts
 msgid "Dark"
@@ -859,10 +862,6 @@ msgstr "අවරෝහණ"
 msgid "Description"
 msgstr "විස්තරය"
 
-#: ../../../lib/web/src/components/layout/right-panel.tsx
-msgid "Details Panel"
-msgstr "විස්තර පුවරුව"
-
 #: ../../../lib/web/src/components/language-picker.tsx
 #: ../../../lib/web/src/components/timezone-select.tsx
 #: ../../../lib/web/src/components/timezone-select.tsx
@@ -919,6 +918,10 @@ msgstr "බාගත කරන්න"
 #: ../../../lib/web/src/components/ui/image-lightbox.tsx
 msgid "Download failed"
 msgstr "බාගත කිරීම අසාර්ථක විය"
+
+#: ../../../lib/web/src/components/entity/entity-object-links.tsx
+msgid "Duplicated by"
+msgstr "අනුපිටපත් කළ"
 
 #: ../../../lib/web/src/components/entity/entity-activity-list.tsx
 #: ../../../lib/web/src/components/entity/entity-object-links.tsx
@@ -1020,13 +1023,19 @@ msgid "Failed to add account"
 msgstr "ගිණුම එක් කිරීමට අසමත් විය"
 
 #: ../../../lib/web/src/components/comment-share-button.tsx
+#: ../../../lib/web/src/components/share-menu.tsx
 #: ../../../lib/web/src/components/ui/copy-button.tsx
 #: ../../../lib/web/src/lib/toast-utils.ts
 msgid "Failed to copy"
 msgstr "පිටපත් කිරීමට අසමත් විය"
 
+#: ../../../lib/web/src/components/entity/entity-create-object-dialog.tsx
+msgid "Failed to create item"
+msgstr "අයිතමයක් සෑදීමට අසමත් විය"
+
 #: ../../../lib/web/src/components/entity/entity-object-links.tsx
-#: ../../../lib/web/src/components/options-menu.tsx
+#: ../../../lib/web/src/components/share-menu.tsx
+#: ../../../lib/web/src/components/share-menu.tsx
 msgid "Failed to create link"
 msgstr "සබැඳියක් සෑදීමට අසමත් විය"
 
@@ -1179,6 +1188,11 @@ msgstr "තේමාවෙන්"
 msgid "Go back"
 msgstr "ආපසු යන්න"
 
+#: ../../../lib/web/src/components/colour-picker.tsx
+msgctxt "colour"
+msgid "Green"
+msgstr "කොළ"
+
 #: ../../../lib/web/src/features/access/access-dialog.tsx
 msgid "Group"
 msgstr "කණ්ඩායම"
@@ -1191,6 +1205,10 @@ msgstr "අනුව කාණ්ඩ කරන්න"
 #: ../../../lib/web/src/features/access/access-list.tsx
 msgid "Group: {0}"
 msgstr "කණ්ඩායම: {0}"
+
+#: ../../../lib/web/src/components/colour-picker.tsx
+msgid "Hex code"
+msgstr "හෙක්ස් කේතය"
 
 #: ../../../lib/web/src/components/audit-timeline.tsx
 msgid "History"
@@ -1209,6 +1227,8 @@ msgid "Hot"
 msgstr "උණුසුම්"
 
 #: ../../../lib/web/src/components/entity/entity-field-dialog.tsx
+#: ../../../lib/web/src/components/entity/entity-tree-view.tsx
+#: ../../../lib/web/src/components/entity/entity-view-sheet.tsx
 msgid "ID"
 msgstr "හැඳුනුම"
 
@@ -1270,6 +1290,10 @@ msgstr "විශාල"
 msgid "Layout"
 msgstr "පිරිසැලසුම"
 
+#: ../../../lib/web/src/components/entity/entity-field-dialog.tsx
+msgid "Letters, numbers, hyphens, and underscores only"
+msgstr "අකුරු, ඉලක්කම්, හයිෆන් සහ යටි ඉරි පමණි"
+
 #: ../../../lib/web/src/components/post-tags.tsx
 msgid "Letters, numbers, spaces, hyphens, and slashes only"
 msgstr "අකුරු, ඉලක්කම්, හිස්තැන්, ඉරි සහ ස්ලෑෂ් පමණි"
@@ -1278,11 +1302,9 @@ msgstr "අකුරු, ඉලක්කම්, හිස්තැන්, ඉර
 msgid "Light"
 msgstr "ලා"
 
-#: ../../../lib/web/src/components/options-menu.tsx
-msgid "Link"
-msgstr "සබැඳිය"
-
 #: ../../../lib/web/src/components/entity/entity-activity-list.tsx
+#: ../../../lib/web/src/components/entity/entity-object-links.tsx
+#: ../../../lib/web/src/components/entity/entity-object-links.tsx
 #: ../../../lib/web/src/components/entity/entity-object-links.tsx
 msgid "Links"
 msgstr "සබැඳි"
@@ -1366,6 +1388,7 @@ msgid "Members"
 msgstr "සාමාජිකයින්"
 
 #: ../../../lib/web/src/components/layout/mochi-menu.tsx
+#: ../../../lib/web/src/components/layout/mochi-menu.tsx
 #: src/shell-menu.tsx
 msgid "Menu"
 msgstr "මෙනුව"
@@ -1402,9 +1425,19 @@ msgstr "සඳුදා"
 msgid "Month"
 msgstr "මාසය"
 
+#: ../../../lib/web/src/components/entity/entity-board-card.tsx
+#: ../../../lib/web/src/components/tree-row.tsx
+msgid "More actions"
+msgstr "තවත් ක්‍රියා"
+
 #: ../../../lib/web/src/components/options-menu.tsx
 msgid "More options"
 msgstr "තවත් විකල්ප"
+
+#: ../../../lib/web/src/components/entity/entity-board-card.tsx
+#: ../../../lib/web/src/components/tree-row.tsx
+msgid "Move to"
+msgstr "වෙත ගෙන යන්න"
 
 #: ../../../lib/web/src/components/entity/entity-activity-list.tsx
 msgid "Moved"
@@ -1422,6 +1455,7 @@ msgstr "{0} වෙත ගෙන යමින්"
 #: ../../../lib/web/src/components/entity/entity-field-dialog.tsx
 #: ../../../lib/web/src/components/entity/entity-option-dialog.tsx
 #: ../../../lib/web/src/components/entity/entity-view-sheet.tsx
+#: ../../../lib/web/src/components/ui/create-entity-dialog.tsx
 msgid "Name"
 msgstr "නම"
 
@@ -1523,10 +1557,6 @@ msgstr "ස්ථාන හමු නොවීය"
 msgid "No results found"
 msgstr "ප්‍රතිඵල හමු නොවීය"
 
-#: ../../../lib/web/src/components/command-menu.tsx
-msgid "No results found."
-msgstr "ප්‍රතිඵල හමු නොවීය."
-
 #: ../../../lib/web/src/components/timezone-select.tsx
 msgid "No time zone found."
 msgstr "වේලා කලාප හමු නොවීය."
@@ -1552,6 +1582,7 @@ msgstr "බැලීම් නැත"
 #: ../../../lib/web/src/components/entity/entity-create-object-dialog.tsx
 #: ../../../lib/web/src/components/entity/entity-create-object-dialog.tsx
 #: ../../../lib/web/src/components/entity/entity-create-object-dialog.tsx
+#: ../../../lib/web/src/components/entity/entity-field-editor.tsx
 #: ../../../lib/web/src/components/entity/entity-object-detail-panel.tsx
 #: ../../../lib/web/src/components/entity/entity-object-detail-panel.tsx
 #: ../../../lib/web/src/components/entity/entity-object-detail-panel.tsx
@@ -1613,10 +1644,6 @@ msgctxt "item number"
 msgid "Number"
 msgstr "අංකය"
 
-#: ../../../lib/web/src/components/filter-bar.tsx
-msgid "On"
-msgstr "සක්‍රීයයි"
-
 #: ../../../lib/web/src/features/errors/not-found-error.tsx
 msgid "Oops! Page Not Found!"
 msgstr "අහෝ! පිටුව හමු නොවීය!"
@@ -1633,7 +1660,6 @@ msgstr "ක්‍රියා විවෘත කරන්න"
 msgid "Open menu"
 msgstr "මෙනුව විවෘත කරන්න"
 
-#: ../../../lib/web/src/components/layout/top-bar.tsx
 #: ../../../lib/web/src/components/layout/top-bar.tsx
 #: src/shell-menu.tsx
 #: src/shell-menu.tsx
@@ -1666,6 +1692,11 @@ msgstr "විකල්ප නම"
 #: ../../../lib/web/src/components/entity/entity-field-dialog.tsx
 msgid "Options"
 msgstr "විකල්ප"
+
+#: ../../../lib/web/src/components/colour-picker.tsx
+msgctxt "colour"
+msgid "Orange"
+msgstr "තැඹිලි"
 
 #: ../../../lib/web/src/features/access/access-dialog.tsx
 msgid "Other"
@@ -1710,6 +1741,11 @@ msgstr "පුද්ගලයන්"
 #: src/use-permission-request.tsx
 msgid "Permission request"
 msgstr "අවසර ඉල්ලීම"
+
+#: ../../../lib/web/src/components/colour-picker.tsx
+msgctxt "colour"
+msgid "Pink"
+msgstr "රෝස"
 
 #: ../../../lib/web/src/components/comment-composer.tsx
 #: ../../../lib/web/src/features/errors/general-error.tsx
@@ -1757,6 +1793,10 @@ msgid "Processing…"
 msgstr "සකසමින්…"
 
 #: ../../../lib/web/src/components/ai-prompts-editor.tsx
+msgid "Prompt reset to default"
+msgstr "විමසුම පෙරනිමියට යළි සකසන ලදී"
+
+#: ../../../lib/web/src/components/ai-prompts-editor.tsx
 msgid "Prompt saved"
 msgstr "විමසුම සුරකින ලදී"
 
@@ -1796,6 +1836,11 @@ msgstr "පටිගත කිරීම අසාර්ථක විය. කර�
 msgid "Recording produced no audio"
 msgstr "පටිගත කිරීමේ ශබ්දයක් නැත"
 
+#: ../../../lib/web/src/components/colour-picker.tsx
+msgctxt "colour"
+msgid "Red"
+msgstr "රතු"
+
 #: ../../../lib/web/src/components/layout/authenticated-layout.tsx
 msgid "Redirecting to login."
 msgstr "පිවිසුම වෙත redirect කරමින්."
@@ -1833,19 +1878,13 @@ msgstr "මතක් කිරීම"
 
 #: ../../../lib/web/src/components/attachment-composer.tsx
 #: ../../../lib/web/src/components/attachment-composer.tsx
+#: ../../../lib/web/src/components/attachment-composer.tsx
 #: ../../../lib/web/src/components/entity/add-field-dialog.tsx
 #: ../../../lib/web/src/features/access/access-list.tsx
 msgid "Remove"
 msgstr "ඉවත් කරන්න"
 
-#. placeholder {0}: filter.label
-#: ../../../lib/web/src/components/filter-bar.tsx
-#: ../../../lib/web/src/components/filter-bar.tsx
-msgid "Remove {0} filter"
-msgstr "{0} පෙරහන ඉවත් කරන්න"
-
 #: ../../../lib/web/src/components/entity/entity-create-object-dialog.tsx
-#: ../../../lib/web/src/components/member-list.tsx
 #: ../../../lib/web/src/components/member-list.tsx
 #: ../../../lib/web/src/components/person-picker.tsx
 #: ../../../lib/web/src/components/person-picker.tsx
@@ -1880,6 +1919,10 @@ msgstr "අයිතමය ඉවත් කරන්න"
 msgid "Remove link"
 msgstr "සබැඳිය ඉවත් කරන්න"
 
+#: ../../../lib/web/src/components/member-list.tsx
+msgid "Remove member"
+msgstr "සාමාජිකයා ඉවත් කරන්න"
+
 #: ../../../lib/web/src/components/entity/entity-board-column.tsx
 #: ../../../lib/web/src/components/entity/entity-board-column.tsx
 msgid "Rename"
@@ -1900,10 +1943,11 @@ msgstr "පුනරාවර්තනය වේ"
 
 #: ../../../lib/web/src/components/entity/entity-comment-thread.tsx
 #: ../../../lib/web/src/components/entity/entity-comment-thread.tsx
+#: ../../../lib/web/src/components/entity/entity-comment-thread.tsx
 msgid "Reply"
 msgstr "පිළිතුර"
 
-#. placeholder {0}: comment.name || comment.author
+#. placeholder {0}: comment.name
 #: ../../../lib/web/src/components/entity/entity-comment-thread.tsx
 msgid "Reply to {0}"
 msgstr "{0} ට පිළිතුරු දෙන්න"
@@ -1958,12 +2002,9 @@ msgid "RSS access revoked"
 msgstr "RSS ප්‍රවේශය අහෝසි කරන ලදී"
 
 #: ../../../lib/web/src/components/options-menu.tsx
+#: ../../../lib/web/src/components/options-menu.tsx
 msgid "RSS feed"
 msgstr "RSS සංග්‍රහය"
-
-#: ../../../lib/web/src/components/options-menu.tsx
-msgid "RSS URL copied to clipboard"
-msgstr "RSS URL ක්ලිප්බෝඩ් වෙත පිටපත් කරන ලදී"
 
 #: ../../../lib/web/src/lib/preference-utils.ts
 msgid "Saturday"
@@ -1982,12 +2023,10 @@ msgstr "සුරකින්න"
 #: ../../../lib/web/src/components/entity/entity-view-options-bar.tsx
 #: ../../../lib/web/src/components/entity/entity-view-options-bar.tsx
 #: ../../../lib/web/src/components/entity/entity-view-options-bar.tsx
-#: ../../../lib/web/src/components/filter-bar.tsx
 #: ../../../lib/web/src/components/header-search.tsx
 #: ../../../lib/web/src/components/inline-entity-search.tsx
 #: ../../../lib/web/src/components/person-picker.tsx
 #: ../../../lib/web/src/components/search-entity-page.tsx
-#: ../../../lib/web/src/components/search.tsx
 msgid "Search"
 msgstr "සොයන්න"
 
@@ -2106,6 +2145,7 @@ msgstr "සැකසුම්"
 
 #: ../../../lib/web/src/components/comment-share-button.tsx
 #: ../../../lib/web/src/components/comment-share-button.tsx
+#: ../../../lib/web/src/components/share-menu.tsx
 msgid "Share"
 msgstr "බෙදාගන්න"
 
@@ -2146,6 +2186,11 @@ msgstr "පිට වෙමින්..."
 #: ../../../lib/web/src/components/entity/entity-field-dialog.tsx
 msgid "Single line of text only"
 msgstr "පෙළ එක් පේළියක් පමණි"
+
+#: ../../../lib/web/src/components/colour-picker.tsx
+msgctxt "colour"
+msgid "Slate"
+msgstr "ස්ලේට් අළු"
 
 #: ../../../lib/web/src/lib/preference-utils.ts
 #: ../../../lib/web/src/lib/preference-utils.ts
@@ -2226,6 +2271,11 @@ msgstr "ටැගය අක්ෂර 50ක් හෝ ඊට අඩු විය 
 msgid "Tags"
 msgstr "ටැග"
 
+#: ../../../lib/web/src/components/colour-picker.tsx
+msgctxt "colour"
+msgid "Teal"
+msgstr "නිල්-කොළ"
+
 #: ../../../lib/web/src/components/calendar/status.ts
 msgctxt "event status"
 msgid "Tentative"
@@ -2304,13 +2354,6 @@ msgstr "වෙත"
 msgid "Toggle section"
 msgstr "කොටස ටොගල් කරන්න"
 
-#: ../../../lib/web/src/components/ui/sidebar.tsx
-#: ../../../lib/web/src/components/ui/sidebar.tsx
-#: ../../../lib/web/src/components/ui/sidebar.tsx
-#: ../../../lib/web/src/components/ui/sidebar.tsx
-msgid "Toggle sidebar"
-msgstr "පැති තීරුව මාරු කරන්න"
-
 #: ../../../lib/web/src/components/entity/keyboard-shortcuts-help.tsx
 msgid "Toggle view options"
 msgstr "දර්ශන විකල්ප ටොගල කරන්න"
@@ -2353,10 +2396,6 @@ msgstr "අඟහරුවාදා"
 msgid "Type"
 msgstr "වර්ගය"
 
-#: ../../../lib/web/src/components/command-menu.tsx
-msgid "Type a command or search"
-msgstr "විධානයක් ටයිප් කරන්න හෝ සොයන්න"
-
 #: ../../../lib/web/src/components/game/game-chat-input.tsx
 msgid "Type a message"
 msgstr "පණිවිඩයක් ටයිප් කරන්න"
@@ -2396,9 +2435,10 @@ msgstr "එක්සත් ජනපදය"
 #: ../../../lib/web/src/components/entity/entity-activity-list.tsx
 #: ../../../lib/web/src/components/entity/entity-activity-list.tsx
 #: ../../../lib/web/src/components/entity/entity-activity-list.tsx
-#: ../../../lib/web/src/components/entity/entity-board-card.tsx
+#: ../../../lib/web/src/components/entity/entity-comment-thread.tsx
 #: ../../../lib/web/src/components/entity/entity-field-dialog.tsx
-#: ../../../lib/web/src/components/tree-row.tsx
+#: ../../../lib/web/src/components/entity/entity-queries.ts
+#: ../../../lib/web/src/components/member-list.tsx
 #: ../../../lib/web/src/components/tree-row.tsx
 #: ../../../lib/web/src/components/tree-table-header.tsx
 #: ../../../lib/web/src/features/accounts/types.ts
@@ -2488,6 +2528,11 @@ msgstr "අයිතමයේ විස්තර බලන්න සහ සං�
 msgid "View controls"
 msgstr "පාලන බලන්න"
 
+#: ../../../lib/web/src/components/colour-picker.tsx
+msgctxt "colour"
+msgid "Violet"
+msgstr "දම්"
+
 #: ../../../lib/web/src/lib/shell-errors.ts
 msgid "Voice recording is not supported in this browser"
 msgstr "මෙම බ්‍රව්සරයේ හඬ පටිගත කිරීමට සහාය නැත"
@@ -2498,7 +2543,6 @@ msgid "Watch"
 msgstr "නරඹන්න"
 
 #: ../../../lib/web/src/components/entity/entity-view-options-bar.tsx
-#: ../../../lib/web/src/components/filter-bar.tsx
 msgid "Watched"
 msgstr "නැරඹූ"
 
@@ -2514,6 +2558,11 @@ msgstr "අපි <0>{0}</0> වෙත සත්‍යාපන කේතයක�
 #: ../../../lib/web/src/lib/preference-utils.ts
 msgid "Wednesday"
 msgstr "බදාදා"
+
+#: ../../../lib/web/src/components/colour-picker.tsx
+msgctxt "colour"
+msgid "White"
+msgstr "සුදු"
 
 #: ../../../lib/web/src/components/calendar/date-header.tsx
 msgid "Year"

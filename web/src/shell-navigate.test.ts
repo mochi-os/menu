@@ -5,6 +5,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { askOnChannel, frameShim, offerChannel } from './test/frame-shim'
 
 // Same approach as shell-webauthn.test.ts: public/shell.js runs in the top
 // window, outside the React tree and outside the bundler, so it is loaded as
@@ -34,6 +35,10 @@ function boot(
     granted?: boolean
     token?: (app: string) => Promise<Record<string, unknown>>
     path?: string
+    // What /_/shell answers, asked at each request: null fails the request,
+    // and a promise holds it until the test settles it.
+    shell?: () =>
+      Record<string, unknown> | null | Promise<Record<string, unknown> | null>
   } = {}
 ) {
   const app = options.app === undefined ? null : options.app
@@ -43,6 +48,8 @@ function boot(
   window.history.replaceState({}, '', options.path ?? HOME)
 
   const tokenApps: unknown[] = []
+  // Every /_/token request's body, whole.
+  const tokenBodies: Record<string, unknown>[] = []
   // Every permission check the shell made. The no-app-id case asserts on this
   // being EMPTY: with no resolved app there is no grant to consult, and asking
   // anyway would risk answering with the previous app's.
@@ -57,10 +64,19 @@ function boot(
           json: () => Promise.resolve({ data: { granted } }),
         })
       }
+      if (options.shell && String(url).indexOf('/_/shell') >= 0) {
+        return Promise.resolve(options.shell()).then((answer) =>
+          answer === null
+            ? { ok: false, json: () => Promise.resolve({}) }
+            : { ok: true, json: () => Promise.resolve(answer) }
+        )
+      }
       if (String(url).indexOf('/_/token') >= 0) {
         let bodyApp: string | null = null
         try {
-          bodyApp = JSON.parse(init?.body ?? '{}').app ?? null
+          const body = JSON.parse(init?.body ?? '{}')
+          tokenBodies.push(body)
+          bodyApp = body.app ?? null
         } catch {
           bodyApp = null
         }
@@ -122,10 +138,21 @@ function boot(
     posted.length = 0
   }
 
-  return { send, settle, path, tokenApps, iframe, posted, checks, start }
+  return {
+    send,
+    settle,
+    path,
+    tokenApps,
+    tokenBodies,
+    iframe,
+    posted,
+    checks,
+    start,
+  }
 }
 
 afterEach(() => {
+  frameShim.enabled = true
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
   window.history.replaceState({}, '', '/')
@@ -256,34 +283,238 @@ describe('shell navigate handlers ignore a message with no target', () => {
 describe('shell storage proxy namespaces by app', () => {
   afterEach(() => localStorage.clear())
 
-  it('writes and reads under app:<name>:', async () => {
-    const shell = boot()
+  const read = async (
+    shell: ReturnType<typeof boot>,
+    key: string,
+    id: number
+  ) => {
+    shell.send({ type: 'storage.get', id, key })
+    await shell.settle()
+    return shell.posted.find((m) => m.type === 'storage.result' && m.id === id)
+      ?.value
+  }
+
+  it('writes and reads under app:<id>:, the app id core resolved for the frame', async () => {
+    const shell = boot({ app: 'feeds-entity' })
     shell.send({ type: 'storage.set', key: 'view', value: 'grid' })
     await shell.settle()
-    expect(localStorage.getItem('app:feeds:view')).toBe('grid')
+    expect(localStorage.getItem('app:feeds-entity:view')).toBe('grid')
     // Never the bare key: that is the slot a differently-loaded copy of this
     // app, or another app entirely, would collide on.
     expect(localStorage.getItem('view')).toBeNull()
+    expect(localStorage.getItem('app:feeds:view')).toBeNull()
   })
 
-  it('removes the namespaced key', async () => {
-    const shell = boot()
-    shell.send({ type: 'storage.set', key: 'draft', value: 'x' })
+  it('keys an app reached by a direct entity URL as at its own path', async () => {
+    // The first segment is the entity's fingerprint, not the app's path:
+    // keyed on it, the app read a namespace of its own for every entity
+    // opened that way, and none of them the one it writes at /feeds/.
+    localStorage.setItem('app:feeds-entity:view', 'grid')
+    const shell = boot({ app: 'feeds-entity', path: '/abc123def/' })
+    expect(await read(shell, 'view', 1)).toBe('grid')
+    shell.send({ type: 'storage.set', key: 'filter', value: 'all' })
     await shell.settle()
-    shell.send({ type: 'storage.remove', key: 'draft' })
+    expect(localStorage.getItem('app:feeds-entity:filter')).toBe('all')
+    expect(localStorage.getItem('app:abc123def:filter')).toBeNull()
+  })
+
+  it('answers a request made before the id is known once it is', async () => {
+    let mint: (data: Record<string, unknown>) => void = () => {}
+    const shell = boot({
+      token: () =>
+        new Promise((resolve) => {
+          mint = resolve
+        }),
+    })
+    shell.send({ type: 'storage.set', key: 'view', value: 'list' })
+    shell.send({ type: 'storage.get', id: 7, key: 'view' })
     await shell.settle()
-    expect(localStorage.getItem('app:feeds:draft')).toBeNull()
+    // Under no namespace yet: not the path's, not a guessed one.
+    expect(shell.posted.filter((m) => m.type === 'storage.result')).toEqual([])
+    const keys = Array.from(
+      { length: localStorage.length },
+      (_, i) => localStorage.key(i) ?? ''
+    )
+    expect(keys.filter((key) => key.startsWith('app:'))).toEqual([])
+
+    mint({ app: 'feeds-entity', token: 'app-token' })
+    await shell.settle()
+    expect(localStorage.getItem('app:feeds-entity:view')).toBe('list')
+    expect(shell.posted).toContainEqual({
+      type: 'storage.result',
+      id: 7,
+      value: 'list',
+    })
+  })
+
+  // Shells before the id kept an app's values under its path. They move to
+  // the id's prefix once the id is known, so a value the app only ever reads
+  // (a pinned chat, a hidden calendar) survives, and nothing is left behind
+  // under the old prefix for a later shell to lose.
+  it('moves the values a shell before the id kept under the path to the id', async () => {
+    localStorage.setItem('app:feeds:collapsed', 'true')
+    localStorage.setItem('app:feeds:pinned', '["a","b"]')
+    const shell = boot({ app: 'feeds-entity' })
+    await shell.settle()
+    expect(localStorage.getItem('app:feeds-entity:collapsed')).toBe('true')
+    expect(localStorage.getItem('app:feeds-entity:pinned')).toBe('["a","b"]')
+    expect(localStorage.getItem('app:feeds:collapsed')).toBeNull()
+    expect(localStorage.getItem('app:feeds:pinned')).toBeNull()
+    expect(await read(shell, 'collapsed', 1)).toBe('true')
+  })
+
+  it('keeps a value the id already holds over the one the path kept', async () => {
+    localStorage.setItem('app:feeds:collapsed', 'true')
+    localStorage.setItem('app:feeds-entity:collapsed', 'false')
+    const shell = boot({ app: 'feeds-entity' })
+    expect(await read(shell, 'collapsed', 1)).toBe('false')
+    // The superseded copy goes too: left there it would never be read.
+    expect(localStorage.getItem('app:feeds:collapsed')).toBeNull()
+  })
+
+  it("moves only this app's path keys, not another app's or the shell's", async () => {
+    localStorage.setItem('app:feedsx:view', 'theirs')
+    localStorage.setItem('app:settings:view', 'theirs')
+    localStorage.setItem('shell:sidebar', 'open')
+    localStorage.setItem('app:feeds:view', 'mine')
+    const shell = boot({ app: 'feeds-entity' })
+    await shell.settle()
+    expect(localStorage.getItem('app:feeds-entity:view')).toBe('mine')
+    expect(localStorage.getItem('app:feedsx:view')).toBe('theirs')
+    expect(localStorage.getItem('app:settings:view')).toBe('theirs')
+    expect(localStorage.getItem('shell:sidebar')).toBe('open')
+  })
+
+  it('answers a read made before the id with the value the path kept', async () => {
+    localStorage.setItem('app:feeds:collapsed', 'true')
+    let mint: (data: Record<string, unknown>) => void = () => {}
+    const shell = boot({
+      token: () =>
+        new Promise((resolve) => {
+          mint = resolve
+        }),
+    })
+    shell.send({ type: 'storage.get', id: 9, key: 'collapsed' })
+    await shell.settle()
+    mint({ app: 'feeds-entity', token: 'app-token' })
+    await shell.settle()
+    expect(shell.posted).toContainEqual({
+      type: 'storage.result',
+      id: 9,
+      value: 'true',
+    })
+  })
+
+  it('reads and removes under the id alone once the values have moved', async () => {
+    const shell = boot({ app: 'feeds-entity' })
+    await shell.settle()
+    // Written after the move, as a page that never loaded the moved app
+    // might: nothing reads the old prefix any more.
+    localStorage.setItem('app:feeds:stale', 'old')
+    expect(await read(shell, 'stale', 1)).toBeNull()
+    localStorage.setItem('app:feeds-entity:gone', 'x')
+    shell.send({ type: 'storage.remove', key: 'gone' })
+    shell.send({ type: 'storage.remove', key: 'stale' })
+    await shell.settle()
+    expect(localStorage.getItem('app:feeds-entity:gone')).toBeNull()
+    expect(localStorage.getItem('app:feeds:stale')).toBe('old')
+  })
+
+  it('keeps the values of an app whose id is its path where they are', async () => {
+    // A development app's id can be its directory name, so the two prefixes
+    // are one: a move would read every key as already held and delete it.
+    localStorage.setItem('app:feeds:view', 'grid')
+    const shell = boot({ app: 'feeds' })
+    expect(await read(shell, 'view', 1)).toBe('grid')
+    expect(localStorage.getItem('app:feeds:view')).toBe('grid')
   })
 
   it("does not read another app's value", async () => {
-    const shell = boot()
-    localStorage.setItem('app:settings:secret', 'other-app-value')
-    localStorage.setItem('app:feeds:secret', 'mine')
+    const shell = boot({ app: 'feeds-entity' })
+    localStorage.setItem('app:settings-entity:secret', 'other-app-value')
+    localStorage.setItem('app:feeds-entity:secret', 'mine')
     shell.send({ type: 'storage.set', key: 'secret', value: 'mine-again' })
     await shell.settle()
     // The write landed in this app's slot and left the neighbour alone.
-    expect(localStorage.getItem('app:feeds:secret')).toBe('mine-again')
-    expect(localStorage.getItem('app:settings:secret')).toBe('other-app-value')
+    expect(localStorage.getItem('app:feeds-entity:secret')).toBe('mine-again')
+    expect(localStorage.getItem('app:settings-entity:secret')).toBe(
+      'other-app-value'
+    )
+  })
+
+  // A page reads its storage as it loads, before its 'ready' is answered. In
+  // a cross-app navigation that request comes while the navigation is still
+  // in flight, and is answered under the incoming app's id once that is
+  // known; the outgoing page, still on screen dimmed, is answered nothing.
+  describe('during a cross-app navigation', () => {
+    async function crossing() {
+      const mints: Record<string, (data: Record<string, unknown>) => void> =
+        {}
+      const shell = boot({
+        token: (app) =>
+          app === 'feeds'
+            ? Promise.resolve({ app: 'feeds-entity', token: 'token' })
+            : new Promise((resolve) => {
+                mints[app] = resolve
+              }),
+      })
+      await shell.start()
+      localStorage.setItem('app:feeds-entity:view', 'outgoing')
+      localStorage.setItem('app:settings-entity:view', 'incoming')
+      shell.send({ type: 'navigate-external', url: '/settings/' })
+      await shell.settle()
+      const frame = document.getElementById('app-frame') as HTMLIFrameElement
+      expect(frame).not.toBe(shell.iframe)
+      const heard: Record<string, unknown>[] = []
+      offerChannel(frame, {
+        heard: (message) => heard.push(message as Record<string, unknown>),
+      })
+      return { shell, frame, heard, mints }
+    }
+
+    const results = (messages: Record<string, unknown>[]) =>
+      messages.filter((m) => m.type === 'storage.result')
+
+    it("answers the incoming page under its app's id once that is known", async () => {
+      const { shell, frame, heard, mints } = await crossing()
+      askOnChannel(frame, { type: 'storage.get', id: 1, key: 'view' })
+      await shell.settle()
+      // Not under the outgoing app's id, and not before the incoming one's.
+      expect(results(heard)).toEqual([])
+
+      mints.settings({ app: 'settings-entity', token: 'token' })
+      await shell.settle()
+      expect(results(heard)).toEqual([
+        { type: 'storage.result', id: 1, value: 'incoming' },
+      ])
+    })
+
+    it('answers the outgoing page nothing, before the id is known or after', async () => {
+      const { shell, mints } = await crossing()
+      // On the outgoing page's own channel, which the shell took at boot.
+      shell.send({ type: 'storage.get', id: 2, key: 'view' })
+      await shell.settle()
+      mints.settings({ app: 'settings-entity', token: 'token' })
+      await shell.settle()
+      shell.send({ type: 'storage.get', id: 3, key: 'view' })
+      await shell.settle()
+      expect(results(shell.posted)).toEqual([])
+    })
+
+    it('answers nothing to a page that has gone before the id is known', async () => {
+      const { shell, frame, heard, mints } = await crossing()
+      askOnChannel(frame, { type: 'storage.get', id: 4, key: 'view' })
+      await shell.settle()
+      // The incoming page goes (pagehide) before its app's id is known.
+      const event = new MessageEvent('message', { data: { type: 'leaving' } })
+      Object.defineProperty(event, 'source', { value: frame.contentWindow })
+      window.dispatchEvent(event)
+      await shell.settle()
+
+      mints.settings({ app: 'settings-entity', token: 'token' })
+      await shell.settle()
+      expect(results(heard)).toEqual([])
+    })
   })
 })
 
@@ -701,6 +932,8 @@ describe('shell token: a response from before a navigation is dead on arrival', 
     await shell.settle()
     tokens.take('settings').reject(new Error('session expired'))
     await shell.settle() // iframe swapped anyway; the refresh must now belong to settings
+    // The settings page loads, and its shim offers its channel.
+    offerChannel(document.getElementById('app-frame') as HTMLIFrameElement)
 
     // Ten minutes later the surviving timer fires. Unfixed, this was still
     // feeds' timer: it minted a FEEDS token for the settings iframe.
@@ -720,6 +953,78 @@ describe('shell token: a response from before a navigation is dead on arrival', 
     // URLs working. This mint answered without one, hence the empty string.
     expect(refreshes).toEqual([
       { type: 'token-refresh', token: 'settings-token', asset: '' },
+    ])
+  })
+
+  it('drops a refresh in flight when the page leaves its frame', async () => {
+    vi.useFakeTimers()
+    const frames = watch_frames()
+    const tokens = deferredTokens()
+    const shell = boot({ token: tokens.token })
+
+    shell.send({ type: 'ready' })
+    await shell.settle()
+    tokens.take('feeds').resolve({ app: 'feeds-entity', token: 'feeds-token' })
+    await shell.settle() // feeds' refresh timer armed
+
+    // The refresh fires and its mint goes in flight...
+    vi.advanceTimersByTime(10 * 60 * 1000)
+    await shell.settle()
+    // ...and the page leaves its frame before it resolves.
+    shell.send({ type: 'leaving' })
+    await shell.settle()
+    tokens.take('feeds').resolve({ app: 'feeds-entity', token: 'feeds-token' })
+    await shell.settle()
+
+    const refreshes = frames.flatMap((f) =>
+      f.messages.filter((m) => m.type === 'token-refresh')
+    )
+    // THE POINT: the token goes to no page; it went to whichever page the
+    // frame had loaded next.
+    expect(refreshes).toEqual([])
+  })
+
+  it('carries the refresh on for a frame replaced in its app whose own mint failed', async () => {
+    vi.useFakeTimers()
+    const frames = watch_frames()
+    const tokens = deferredTokens()
+    const shell = boot({ token: tokens.token })
+
+    shell.send({ type: 'ready' })
+    await shell.settle()
+    tokens.take('feeds').resolve({ app: 'feeds-entity', token: 'feeds-token' })
+    await shell.settle() // feeds' refresh timer armed
+
+    // The refresh fires and its mint goes in flight...
+    vi.advanceTimersByTime(10 * 60 * 1000)
+    await shell.settle()
+    const refresh = tokens.take('feeds')
+    // ...the page reloads in its frame, which the shell loads again in a new
+    // frame of the same app...
+    shell.send({ type: 'ready', path: '/feeds/' })
+    await shell.settle()
+    sendFromCurrent({ type: 'ready' })
+    await shell.settle()
+    // ...whose own mint fails.
+    tokens.take('feeds').reject(new Error('mint failed'))
+    await shell.settle()
+
+    // The refresh lands for the frame it is no longer for, and goes nowhere;
+    // ten minutes on, the next is the new frame's.
+    refresh.resolve({ app: 'feeds-entity', token: 'feeds-token' })
+    await shell.settle()
+    vi.advanceTimersByTime(10 * 60 * 1000)
+    await shell.settle()
+    tokens.take('feeds').resolve({ app: 'feeds-entity', token: 'later-token' })
+    await shell.settle()
+
+    expect(frames).toHaveLength(2)
+    const refreshes = (index: number) =>
+      frames[index].messages.filter((m) => m.type === 'token-refresh')
+    expect(refreshes(0)).toEqual([])
+    // THE POINT: the new frame is not left without a token for good.
+    expect(refreshes(1)).toEqual([
+      { type: 'token-refresh', token: 'later-token', asset: '' },
     ])
   })
 
@@ -813,42 +1118,73 @@ describe('shell ready watchdog: only the navigation that armed it may complete i
     return { token: () => new Promise<Record<string, unknown>>(() => {}) }
   }
 
-  async function watchdogFiresMidNavigation() {
+  // The load-time timer's time passes with a cross-app navigation in
+  // flight: the first frame withholds 'ready' (which would clear the timer),
+  // the navigation starts a second before the timer is due, and the
+  // incoming frame does not say ready either. Answers the shell and the
+  // incoming frame.
+  async function watchdogFiresMidNavigation(
+    token: (app: string) => Promise<Record<string, unknown>> = heldToken()
+      .token
+  ) {
     vi.useFakeTimers()
-    const shell = boot({ app: 'feeds-entity', token: heldToken().token })
-    // Deliberately no 'ready': sending it would clear the load-time timer.
-
+    const shell = boot({ app: 'feeds-entity', token })
+    await shell.settle()
+    vi.advanceTimersByTime(READY_TIMEOUT_MS - 1000)
     shell.send({ type: 'navigate-external', url: '/settings/' })
     await shell.settle()
-
-    vi.advanceTimersByTime(READY_TIMEOUT_MS)
+    vi.advanceTimersByTime(1000)
     await shell.settle()
-    return shell
+    const frame = document.getElementById('app-frame') as HTMLIFrameElement
+    expect(frame).not.toBe(shell.iframe)
+    return { shell, frame }
   }
 
   const READY_TIMEOUT_MS = 10000
 
-  it('leaves the cross-app guard up, so storage stays refused', async () => {
-    const shell = await watchdogFiresMidNavigation()
-    shell.posted.length = 0
+  it('leaves the cross-app guard up, so a guarded request stays refused', async () => {
+    // Every mint answers, so the incoming frame's 'ready' below can complete
+    // the navigation.
+    const { shell, frame } = await watchdogFiresMidNavigation((app) =>
+      Promise.resolve({ app: app + '-entity', token: 'token' })
+    )
 
-    shell.send({ type: 'storage.get', id: 1, key: 'k' })
+    // Asked on the incoming frame's own channel, the one the shell answers.
+    const heard: Record<string, unknown>[] = []
+    offerChannel(frame, {
+      heard: (message) => heard.push(message as Record<string, unknown>),
+    })
+    askOnChannel(frame, { type: 'clipboard.write', id: 1, text: 'x' })
     await shell.settle()
 
-    // handleStorageGet returns before replying while `navigating` holds. A
-    // reply here means the guard the other nine handlers share is down.
-    expect(shell.posted.filter((m) => m.type === 'storage.result')).toEqual([])
+    // handleClipboardWrite answers nothing while `navigating` holds. A reply
+    // here means the guard the other handlers share is down.
+    expect(heard.filter((m) => m.type === 'clipboard.result')).toEqual([])
+
+    // The same request is answered (refused: no gesture) once the navigation
+    // completes, so the silence above was the guard's.
+    const event = new MessageEvent('message', { data: { type: 'ready' } })
+    Object.defineProperty(event, 'source', { value: frame.contentWindow })
+    window.dispatchEvent(event)
+    await shell.settle()
+    askOnChannel(frame, { type: 'clipboard.write', id: 2, text: 'x' })
+    await shell.settle()
+    expect(heard.filter((m) => m.type === 'clipboard.result')).toEqual([
+      { type: 'clipboard.result', id: 2, ok: false },
+    ])
   })
 
   it('leaves the outgoing frame dimmed and non-interactive', async () => {
-    const shell = await watchdogFiresMidNavigation()
+    const { shell, frame } = await watchdogFiresMidNavigation()
 
-    // handleNavigateExternal dims the frame before the token fetch.
-    // Completing a transition it does not own resets both properties, handing
-    // the OUTGOING app an interactive frame under the INCOMING app's URL —
-    // which the address bar already shows.
+    // swapIframe dims the outgoing frame and keeps the incoming one hidden
+    // behind it until the incoming one is ready. Completing a transition it
+    // does not own tears the outgoing frame down and shows the incoming one
+    // before its page has said it is ready.
+    expect(shell.iframe.isConnected).toBe(true)
     expect(shell.iframe.style.pointerEvents).toBe('none')
     expect(shell.iframe.style.opacity).toBe('0.6')
+    expect(frame.style.visibility).toBe('hidden')
   })
 
   it('still completes the transition it DOES own', async () => {
@@ -871,8 +1207,28 @@ describe('shell ready watchdog: only the navigation that armed it may complete i
 // cookie — the capability a.cookie.* was removed to close. The server now
 // writes that cookie from /_/shell; the shell only broadcasts.
 describe('shell language-set: broadcasts, never writes a cookie', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  // What /_/shell answers: the language the user saved, which the app that
+  // posts language-set has written before it posts.
+  let server: Record<string, unknown> | null = { language: 'fr' }
+  beforeEach(() => {
+    server = { language: 'fr' }
+  })
+  const answered = () => server
+
+  const shellReads = () =>
+    vi
+      .mocked(fetch)
+      .mock.calls.filter(([url]) => String(url).indexOf('/_/shell') >= 0).length
+
+  const changes = (shell: ReturnType<typeof boot>) =>
+    shell.posted.filter((m) => m.type === 'language-change')
+
   it('does not write mochi_language', async () => {
-    const shell = boot({ app: 'feeds-entity' })
+    const shell = boot({ app: 'feeds-entity', shell: answered })
     await shell.start()
 
     shell.send({ type: 'language-set', language: 'fr' })
@@ -881,21 +1237,109 @@ describe('shell language-set: broadcasts, never writes a cookie', () => {
     expect(document.cookie).not.toContain('mochi_language')
   })
 
-  it('still broadcasts the change to the iframe', async () => {
-    const shell = boot({ app: 'feeds-entity' })
+  it('broadcasts the language the server answers, not the one the app posted', async () => {
+    const shell = boot({ app: 'feeds-entity', shell: answered })
     await shell.start()
+    server = { language: 'de', direction: 'ltr' }
+
+    // Any app may post this: its value must reach no other app.
+    shell.send({ type: 'language-set', language: 'fr' })
+    await shell.settle()
+
+    expect(changes(shell)).toEqual([
+      { type: 'language-change', language: 'de', direction: 'ltr' },
+    ])
+    expect(localStorage.getItem('mochi:language')).toBe('de')
+  })
+
+  it("hands the next app the server's language and its direction in the init", async () => {
+    const frames = watch_frames()
+    server = { language: 'en', direction: 'ltr' }
+    const shell = boot({ app: 'feeds-entity', shell: answered })
+    await shell.start()
+    server = { language: 'ar', direction: 'rtl' }
+    shell.send({ type: 'language-set', language: 'fr' })
+    await shell.settle()
+
+    shell.send({ type: 'navigate-external', url: '/settings/' })
+    await shell.settle()
+    const next = document.getElementById('app-frame') as HTMLIFrameElement
+    const ready = new MessageEvent('message', {
+      data: { type: 'ready', path: '/settings/' },
+    })
+    Object.defineProperty(ready, 'source', { value: next.contentWindow })
+    window.dispatchEvent(ready)
+    await shell.settle()
+
+    const init = frames
+      .flatMap((f) => f.messages.filter((m) => m.type === 'init'))
+      .pop()
+    expect(init?.language).toBe('ar')
+    expect(init?.direction).toBe('rtl')
+  })
+
+  it('gives the first init the direction /_/shell answered with the language', async () => {
+    const frames = watch_frames()
+    server = { language: 'ckb', direction: 'rtl' }
+    const shell = boot({ app: 'feeds-entity', shell: answered })
+    shell.send({ type: 'ready' })
+    await shell.settle()
+    const init = frames
+      .flatMap((f) => f.messages.filter((m) => m.type === 'init'))
+      .pop()
+    expect(init?.language).toBe('ckb')
+    expect(init?.direction).toBe('rtl')
+  })
+
+  it('keeps the language it has when the server cannot answer', async () => {
+    server = { language: 'en' }
+    const shell = boot({ app: 'feeds-entity', shell: answered })
+    await shell.start()
+    localStorage.setItem('mochi:language', 'en')
+    server = null
 
     shell.send({ type: 'language-set', language: 'fr' })
     await shell.settle()
 
-    const change = shell.posted.filter((m) => m.type === 'language-change')
-    expect(change).toEqual([{ type: 'language-change', language: 'fr' }])
+    expect(changes(shell)).toEqual([])
+    expect(localStorage.getItem('mochi:language')).toBe('en')
+  })
+
+  it('installs the answer to the last change, whichever answer lands last', async () => {
+    const held: Array<(answer: Record<string, unknown>) => void> = []
+    let holding = false
+    const shell = boot({
+      app: 'feeds-entity',
+      shell: () =>
+        holding
+          ? new Promise((resolve) => {
+              held.push(resolve)
+            })
+          : { language: 'en' },
+    })
+    await shell.start()
+    holding = true
+
+    shell.send({ type: 'language-set', language: 'de' })
+    shell.send({ type: 'language-set', language: 'fr' })
+    await shell.settle()
+    expect(held.length).toBe(2)
+    // The second read answers first; the first, read before the user's
+    // second change was saved, lands after it.
+    held[1]({ language: 'fr' })
+    await shell.settle()
+    held[0]({ language: 'de' })
+    await shell.settle()
+
+    expect(changes(shell).map((m) => m.language)).toEqual(['fr'])
+    expect(localStorage.getItem('mochi:language')).toBe('fr')
   })
 
   it('refuses a tag it cannot parse, rather than storing it', async () => {
-    const shell = boot({ app: 'feeds-entity' })
+    const shell = boot({ app: 'feeds-entity', shell: answered })
     await shell.start()
     localStorage.setItem('mochi:language', 'en')
+    const before = shellReads()
 
     // Each of these reaches localStorage and every open iframe if accepted.
     for (const bad of [
@@ -911,12 +1355,27 @@ describe('shell language-set: broadcasts, never writes a cookie', () => {
     shell.send({ type: 'language-set', language: { toString: () => 'en' } })
     await shell.settle()
 
-    expect(shell.posted.filter((m) => m.type === 'language-change')).toEqual([])
+    expect(changes(shell)).toEqual([])
+    expect(localStorage.getItem('mochi:language')).toBe('en')
+    // Not a report of a change: nothing is asked of the server.
+    expect(shellReads()).toBe(before)
+  })
+
+  it('refuses a tag the server answers that it cannot parse', async () => {
+    const shell = boot({ app: 'feeds-entity', shell: answered })
+    await shell.start()
+    localStorage.setItem('mochi:language', 'en')
+    server = { language: 'EN GB' }
+
+    shell.send({ type: 'language-set', language: 'fr' })
+    await shell.settle()
+
+    expect(changes(shell)).toEqual([])
     expect(localStorage.getItem('mochi:language')).toBe('en')
   })
 
   it('accepts the tags the project actually ships', async () => {
-    const shell = boot({ app: 'feeds-entity' })
+    const shell = boot({ app: 'feeds-entity', shell: answered })
     await shell.start()
 
     for (const good of [
@@ -926,16 +1385,50 @@ describe('shell language-set: broadcasts, never writes a cookie', () => {
       'es-419',
       'en-x-pseudo-rtl',
     ]) {
+      server = { language: good }
       shell.send({ type: 'language-set', language: good })
+      await shell.settle()
     }
+
+    expect(changes(shell).map((m) => m.language)).toEqual([
+      'en',
+      'pt-br',
+      'zh-hant',
+      'es-419',
+      'en-x-pseudo-rtl',
+    ])
+    expect(localStorage.getItem('mochi:language')).toBe('en-x-pseudo-rtl')
+  })
+
+  it("turns the shell's own page to the language's direction", async () => {
+    const shell = boot({ app: 'feeds-entity', shell: answered })
+    await shell.start()
+    // A core older than the direction field: the shell's own list decides.
+    const direction = async (language: string) => {
+      server = { language }
+      shell.send({ type: 'language-set', language })
+      await shell.settle()
+      return document.documentElement.dir
+    }
+    expect(await direction('ckb')).toBe('rtl')
+    // Kurmanji is written in Latin script; Sorani is ckb.
+    expect(await direction('ku')).toBe('ltr')
+    expect(await direction('ar')).toBe('rtl')
+    expect(await direction('en')).toBe('ltr')
+  })
+
+  it('takes the direction core gives with the language over its own list', async () => {
+    const shell = boot({ app: 'feeds-entity', shell: answered })
+    await shell.start()
+    server = { language: 'ku', direction: 'rtl' }
+
+    shell.send({ type: 'language-set', language: 'ku' })
     await shell.settle()
 
-    expect(
-      shell.posted
-        .filter((m) => m.type === 'language-change')
-        .map((m) => m.language)
-    ).toEqual(['en', 'pt-br', 'zh-hant', 'es-419', 'en-x-pseudo-rtl'])
-    expect(localStorage.getItem('mochi:language')).toBe('en-x-pseudo-rtl')
+    expect(document.documentElement.dir).toBe('rtl')
+    expect(changes(shell)).toEqual([
+      { type: 'language-change', language: 'ku', direction: 'rtl' },
+    ])
   })
 })
 
@@ -1008,20 +1501,101 @@ describe('shell app id: every change is announced', () => {
 })
 
 describe('shell download: the app comes from the frame, not the top URL', () => {
-  // Whether the shell FETCHED is the guard's own outcome; whether the download
-  // then completes depends on blob plumbing this harness does not model.
-  function fetched(url: string) {
-    return vi.mocked(fetch).mock.calls.some(([u]) => String(u).includes(url))
+  // The links the shell followed: what the browser was asked to save.
+  let links: { href: string; download: string }[]
+
+  beforeEach(() => {
+    links = []
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(
+      function (this: HTMLAnchorElement) {
+        links.push({ href: this.href, download: this.download })
+      }
+    )
+  })
+
+  afterEach(() => {
+    vi.mocked(HTMLAnchorElement.prototype.click).mockRestore()
+  })
+
+  function followed(url: string) {
+    return links.some((link) => link.href.includes(url))
   }
 
-  it('fetches a URL in the frame stamped app', async () => {
+  it('follows a link to a URL in the frame stamped app', async () => {
     const shell = boot()
     await shell.start()
 
-    shell.send({ type: 'download', id: 1, url: '/feeds/report.csv' })
+    shell.send({ type: 'download', id: 1, url: '/feeds/report.csv', name: 'report.csv' })
     await shell.settle()
 
-    expect(fetched('/feeds/report.csv')).toBe(true)
+    // THE POINT: the browser is handed the file's own address, which a
+    // browser embedded in an app passes on to that app; a blob's it cannot.
+    expect(links).toEqual([
+      { href: window.location.origin + '/feeds/report.csv', download: 'report.csv' },
+    ])
+    // The bytes are not fetched here: the one request for the address is the
+    // probe, a HEAD that follows no redirect.
+    const asked = vi
+      .mocked(fetch)
+      .mock.calls.filter(([u]) => String(u).includes('/feeds/report.csv'))
+    expect(asked).toEqual([
+      [
+        window.location.origin + '/feeds/report.csv',
+        { method: 'HEAD', redirect: 'manual', credentials: 'same-origin' },
+      ],
+    ])
+    expect(shell.posted).toContainEqual({
+      type: 'download.result',
+      id: 1,
+      ok: true,
+    })
+  })
+
+  // Answer the probe for url with response, or, given null, fail it as a
+  // network error does.
+  function probe(url: string, response: Record<string, unknown> | null) {
+    const original = vi.mocked(fetch).getMockImplementation()
+    vi.mocked(fetch).mockImplementation(((u: string, init?: RequestInit) =>
+      String(u).includes(url)
+        ? response === null
+          ? Promise.reject(new TypeError('network'))
+          : Promise.resolve(response)
+        : original?.(u, init)) as typeof fetch)
+  }
+
+  it('follows no link for an address its app answers with a redirect', async () => {
+    const shell = boot()
+    await shell.start()
+    // A redirect the browser was not let follow, as fetch answers it with
+    // redirect: 'manual': followed by a link, it carried the user's cookie
+    // to wherever the app chose.
+    probe('/feeds/export', { type: 'opaqueredirect', ok: false, status: 0 })
+
+    shell.send({ type: 'download', id: 4, url: '/feeds/export', name: 'x.zip' })
+    await shell.settle()
+
+    expect(followed('/feeds/export')).toBe(false)
+    expect(shell.posted).toContainEqual({
+      type: 'download.result',
+      id: 4,
+      ok: false,
+    })
+  })
+
+  it('follows no link when the probe fails', async () => {
+    const shell = boot()
+    await shell.start()
+    probe('/feeds/export', null)
+
+    shell.send({ type: 'download', id: 5, url: '/feeds/export', name: 'x.zip' })
+    await shell.settle()
+
+    expect(followed('/feeds/export')).toBe(false)
+    expect(shell.posted).toContainEqual({
+      type: 'download.result',
+      id: 5,
+      ok: false,
+    })
   })
 
   it('refuses a URL naming another app', async () => {
@@ -1031,7 +1605,7 @@ describe('shell download: the app comes from the frame, not the top URL', () => 
     shell.send({ type: 'download', id: 2, url: '/settings/secrets.csv' })
     await shell.settle()
 
-    expect(fetched('/settings/secrets.csv')).toBe(false)
+    expect(followed('/settings/secrets.csv')).toBe(false)
     expect(shell.posted).toContainEqual({
       type: 'download.result',
       id: 2,
@@ -1048,7 +1622,7 @@ describe('shell download: the app comes from the frame, not the top URL', () => 
     shell.send({ type: 'download', id: 3, url: '/feeds/report.csv' })
     await shell.settle()
 
-    expect(fetched('/feeds/report.csv')).toBe(false)
+    expect(followed('/feeds/report.csv')).toBe(false)
     expect(shell.posted).toContainEqual({
       type: 'download.result',
       id: 3,
@@ -1126,15 +1700,15 @@ describe('shell navigate-back: never past the entry the shell started at', () =>
 
 describe('shell storage.set: bounded so one app cannot fill the origin pool', () => {
   it('stores an ordinary value', async () => {
-    const shell = boot()
+    const shell = boot({ app: 'feeds-entity' })
     await shell.start()
     shell.send({ type: 'storage.set', key: 'view', value: 'grid' })
     await shell.settle()
-    expect(localStorage.getItem('app:feeds:view')).toBe('grid')
+    expect(localStorage.getItem('app:feeds-entity:view')).toBe('grid')
   })
 
   it('refuses a value beyond the cap', async () => {
-    const shell = boot()
+    const shell = boot({ app: 'feeds-entity' })
     await shell.start()
     shell.send({
       type: 'storage.set',
@@ -1142,15 +1716,15 @@ describe('shell storage.set: bounded so one app cannot fill the origin pool', ()
       value: 'x'.repeat(200 * 1024),
     })
     await shell.settle()
-    expect(localStorage.getItem('app:feeds:bulk')).toBeNull()
+    expect(localStorage.getItem('app:feeds-entity:bulk')).toBeNull()
   })
 
   it('refuses a non-string value', async () => {
-    const shell = boot()
+    const shell = boot({ app: 'feeds-entity' })
     await shell.start()
     shell.send({ type: 'storage.set', key: 'n', value: 42 })
     await shell.settle()
-    expect(localStorage.getItem('app:feeds:n')).toBeNull()
+    expect(localStorage.getItem('app:feeds-entity:n')).toBeNull()
   })
 })
 
@@ -1359,41 +1933,74 @@ describe('shell storage proxy bounds each app', () => {
   const big = 'v'.repeat(60 * 1024)
 
   it('refuses a write past the quota and admits it again after a remove', async () => {
-    const shell = boot()
+    const shell = boot({ app: 'feeds-entity' })
     for (let i = 0; i < 4; i++)
       shell.send({ type: 'storage.set', key: 'k' + i, value: big })
     await shell.settle()
-    expect(localStorage.getItem('app:feeds:k3')).toBe(big)
+    expect(localStorage.getItem('app:feeds-entity:k3')).toBe(big)
 
     shell.send({ type: 'storage.set', key: 'k4', value: big })
     await shell.settle()
-    expect(localStorage.getItem('app:feeds:k4')).toBeNull()
+    expect(localStorage.getItem('app:feeds-entity:k4')).toBeNull()
 
     shell.send({ type: 'storage.remove', key: 'k0' })
     shell.send({ type: 'storage.set', key: 'k4', value: big })
     await shell.settle()
-    expect(localStorage.getItem('app:feeds:k4')).toBe(big)
+    expect(localStorage.getItem('app:feeds-entity:k4')).toBe(big)
   })
 
   it('counts what the app already held before this shell loaded', async () => {
-    for (let i = 0; i < 4; i++) localStorage.setItem('app:feeds:old' + i, big)
-    const shell = boot()
+    for (let i = 0; i < 4; i++)
+      localStorage.setItem('app:feeds-entity:old' + i, big)
+    const shell = boot({ app: 'feeds-entity' })
     shell.send({ type: 'storage.set', key: 'more', value: big })
     await shell.settle()
-    expect(localStorage.getItem('app:feeds:more')).toBeNull()
+    expect(localStorage.getItem('app:feeds-entity:more')).toBeNull()
+  })
+
+  it('counts what moved to the id from under the path', async () => {
+    for (let i = 0; i < 4; i++) localStorage.setItem('app:feeds:old' + i, big)
+    const shell = boot({ app: 'feeds-entity' })
+    shell.send({ type: 'storage.set', key: 'more', value: big })
+    await shell.settle()
+    expect(localStorage.getItem('app:feeds-entity:old3')).toBe(big)
+    expect(localStorage.getItem('app:feeds-entity:more')).toBeNull()
+  })
+
+  it('counts what a later refresh moves to the id', async () => {
+    vi.useFakeTimers()
+    try {
+      const shell = boot({ app: 'feeds-entity' })
+      shell.send({ type: 'ready' })
+      await shell.settle() // the 10-minute refresh armed
+      for (let i = 0; i < 3; i++)
+        shell.send({ type: 'storage.set', key: 'k' + i, value: big })
+      await shell.settle()
+      // A shell from before the id, still open in another tab, writes under
+      // the path; the refresh's mint moves it after this shell has counted.
+      localStorage.setItem('app:feeds:late', big)
+      vi.advanceTimersByTime(10 * 60 * 1000)
+      await shell.settle()
+      expect(localStorage.getItem('app:feeds-entity:late')).toBe(big)
+      shell.send({ type: 'storage.set', key: 'more', value: big })
+      await shell.settle()
+      expect(localStorage.getItem('app:feeds-entity:more')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it("does not charge one app for another's keys", async () => {
     for (let i = 0; i < 4; i++)
-      localStorage.setItem('app:settings:old' + i, big)
-    const shell = boot()
+      localStorage.setItem('app:settings-entity:old' + i, big)
+    const shell = boot({ app: 'feeds-entity' })
     shell.send({ type: 'storage.set', key: 'mine', value: big })
     await shell.settle()
-    expect(localStorage.getItem('app:feeds:mine')).toBe(big)
+    expect(localStorage.getItem('app:feeds-entity:mine')).toBe(big)
   })
 
   it('charges an overwrite for the difference, not the sum', async () => {
-    const shell = boot()
+    const shell = boot({ app: 'feeds-entity' })
     for (let i = 0; i < 4; i++)
       shell.send({ type: 'storage.set', key: 'k' + i, value: big })
     // Same size, different bytes: a refused overwrite leaves the old value,
@@ -1401,7 +2008,7 @@ describe('shell storage proxy bounds each app', () => {
     const replacement = 'w'.repeat(big.length)
     shell.send({ type: 'storage.set', key: 'k3', value: replacement })
     await shell.settle()
-    expect(localStorage.getItem('app:feeds:k3')).toBe(replacement)
+    expect(localStorage.getItem('app:feeds-entity:k3')).toBe(replacement)
   })
 })
 
@@ -1515,6 +2122,63 @@ describe('shell leave guard: a page with unsaved edits is asked first', () => {
     shell.send({ type: 'navigate-external', url: '/settings/' })
     await shell.settle()
     expect(shell.path()).toBe('/settings/')
+  })
+
+  it('lets the next attempt through soon after the page says stay, so a page that always says stay cannot trap the user', async () => {
+    const shell = boot({ app: 'feeds-entity' })
+    await shell.start()
+    shell.send({ type: 'unsaved', value: true })
+    shell.send({ type: 'navigate-external', url: '/settings/' })
+    await shell.settle()
+    // Answered at once, with nothing shown to the user.
+    shell.send({ type: 'leave-answer', proceed: false })
+    await shell.settle()
+    expect(shell.path()).toBe(HOME)
+
+    shell.posted.length = 0
+    shell.send({ type: 'navigate-external', url: '/settings/' })
+    await shell.settle()
+    expect(shell.path()).toBe('/settings/')
+    expect(shell.posted).not.toContainEqual({ type: 'leave-request' })
+  })
+
+  it('lets a back through soon after the page says stay, without walking back to it', async () => {
+    const { shell, mounted } = await backWithEdits()
+    sendFromMounted({ type: 'leave-answer', proceed: false })
+    await shell.settle()
+    expect(shell.path()).toBe('/feeds/deeper')
+
+    const go = vi.spyOn(window.history, 'go')
+    shell.posted.length = 0
+    const back = popped()
+    window.history.back()
+    await back
+    await shell.settle()
+    expect(go).not.toHaveBeenCalled()
+    expect(shell.path()).toBe(HOME)
+    expect(frame()).not.toBe(mounted)
+    go.mockRestore()
+  })
+
+  it('asks again once the moment has passed', async () => {
+    const shell = boot({ app: 'feeds-entity' })
+    await shell.start()
+    const now = vi.spyOn(Date, 'now')
+    now.mockReturnValue(1_000_000)
+    shell.send({ type: 'unsaved', value: true })
+    shell.send({ type: 'navigate-external', url: '/settings/' })
+    await shell.settle()
+    shell.send({ type: 'leave-answer', proceed: false })
+    await shell.settle()
+
+    // Long after: the user's next attempt is a new one, and the page is
+    // asked again.
+    now.mockReturnValue(1_000_000 + 60_000)
+    shell.posted.length = 0
+    shell.send({ type: 'navigate-external', url: '/settings/' })
+    await shell.settle()
+    expect(shell.path()).toBe(HOME)
+    expect(shell.posted).toContainEqual({ type: 'leave-request' })
   })
 
   it('prompts on an unload only while the page holds edits, and forgets them with the frame', async () => {
@@ -1730,6 +2394,481 @@ describe('shell: a frame that navigates itself gets nothing', () => {
 // whose page then minted again: two round trips in series. Each frame now
 // mints for the app it was made for as it is made, and its 'ready' is
 // answered with that mint.
+// A frame's first page is handed its app's token only as the page the shell
+// asked for: one whose address carries the shell's secret, which its shim
+// offers back with the page's own channel (iframe-shim.js). A redirect, or the
+// frame navigating before its first page said ready, can put another page of
+// this server there, and that page may name any path.
+describe('shell token: only to the page the shell asked for', () => {
+  afterEach(() => vi.useRealTimers())
+  const current = () =>
+    document.getElementById('app-frame') as HTMLIFrameElement
+  const sendFrom = (
+    frame: HTMLIFrameElement,
+    data: Record<string, unknown>
+  ) => {
+    const event = new MessageEvent('message', { data })
+    Object.defineProperty(event, 'source', { value: frame.contentWindow })
+    window.dispatchEvent(event)
+  }
+  const ofType = (messages: unknown[], type: string) =>
+    (messages as Record<string, unknown>[]).filter((m) => m.type === type)
+
+  it('puts the secret in the frame’s address, and keeps it from the address bar', async () => {
+    const shell = boot()
+    const address = new URL(shell.iframe.src)
+    expect(address.searchParams.get('_shell')).toBe('1')
+    expect(address.searchParams.get('_frame')).toMatch(/^[0-9a-f]{32}$/)
+
+    shell.send({
+      type: 'navigate',
+      path: '/feeds/x?_shell=1&_frame=' + address.searchParams.get('_frame'),
+    })
+    await shell.settle()
+    expect(shell.path()).toBe('/feeds/x')
+  })
+
+  it('answers the first ready on the page’s own channel, not the frame’s window', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    const heard: unknown[] = []
+    offerChannel(shell.iframe, { heard: (message) => heard.push(message) })
+    shell.send({ type: 'ready' })
+    await shell.settle()
+
+    // THE POINT: the token goes where only this page hears it.
+    expect(ofType(heard, 'init')).toMatchObject([{ token: 'app-token' }])
+    expect(ofType(shell.posted, 'init')).toEqual([])
+  })
+
+  it.each([
+    ['offers no channel', undefined],
+    ['offers another secret', 'not-the-secret'],
+    ['offers no secret', null],
+  ] as const)(
+    'hands nothing to a first page that %s',
+    async (_name, secret) => {
+      frameShim.enabled = false
+      const shell = boot()
+      const heard: unknown[] = []
+      if (secret !== undefined) {
+        offerChannel(shell.iframe, {
+          secret,
+          heard: (message) => heard.push(message),
+        })
+      }
+      shell.send({ type: 'ready', path: HOME })
+      await shell.settle()
+
+      expect(ofType(heard, 'init')).toEqual([])
+      expect(ofType(shell.posted, 'init')).toEqual([])
+      // Naming the very path its frame was made for, it is left as it is:
+      // loading that again arrives at the same page.
+      expect(current()).toBe(shell.iframe)
+    }
+  )
+
+  it('loads the path a redirected page names in a new frame, at most twice', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    // A redirect put another page in the frame; it names its own path.
+    shell.send({ type: 'ready', path: '/feeds/other' })
+    await shell.settle()
+    const second = current()
+    expect(second).not.toBe(shell.iframe)
+    expect(new URL(second.src).pathname).toBe('/feeds/other')
+
+    // That one redirects too, and so does the next.
+    sendFrom(second, { type: 'ready', path: '/feeds/third' })
+    await shell.settle()
+    const third = current()
+    expect(third).not.toBe(second)
+    sendFrom(third, { type: 'ready', path: '/feeds/fourth' })
+    await shell.settle()
+    // THE POINT: a page that keeps arriving is not loaded again for ever.
+    expect(current()).toBe(third)
+  })
+
+  it('gives each frame a secret of its own, which opens no other frame', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    const first = new URL(shell.iframe.src).searchParams.get('_frame')
+    offerChannel(shell.iframe)
+    shell.send({ type: 'navigate-external', url: '/settings/' })
+    await shell.settle()
+    const settings = current()
+    expect(settings).not.toBe(shell.iframe)
+    expect(new URL(settings.src).searchParams.get('_frame')).not.toBe(first)
+
+    // A page in the settings frame offers the feeds frame's secret, as a page
+    // of an app opened earlier in this shell could.
+    const heard: unknown[] = []
+    offerChannel(settings, {
+      secret: first,
+      heard: (message) => heard.push(message),
+    })
+    sendFrom(settings, { type: 'ready', path: '/settings/' })
+    await shell.settle()
+    // THE POINT: a secret is good for its own frame and no other.
+    expect(ofType(heard, 'init')).toEqual([])
+  })
+
+  it('takes no other channel once the frame’s page is answered', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    frameShim.enabled = false
+    const shell = boot()
+    const answered: unknown[] = []
+    offerChannel(shell.iframe, { heard: (message) => answered.push(message) })
+    shell.send({ type: 'ready' })
+    await shell.settle()
+    expect(ofType(answered, 'init')).toHaveLength(1)
+
+    // A page the frame holds after it offers a channel with the secret.
+    const later: unknown[] = []
+    offerChannel(shell.iframe, { heard: (message) => later.push(message) })
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000)
+    await shell.settle()
+    // THE POINT: the refresh goes on the channel of the page it answered.
+    expect(ofType(later, 'token-refresh')).toEqual([])
+    expect(ofType(answered, 'token-refresh')).toHaveLength(1)
+  })
+
+  it('loads a redirected first page where it says it is during a cross-app navigation, replacing the top entry', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    offerChannel(shell.iframe)
+    shell.send({ type: 'navigate-external', url: '/settings' })
+    await shell.settle()
+    const settings = current()
+    const depth = history.length
+    // The server answered /settings with a redirect to /settings/, which
+    // lost the frame's secret.
+    sendFrom(settings, { type: 'ready', path: '/settings/' })
+    await shell.settle()
+
+    const again = current()
+    expect(again).not.toBe(settings)
+    expect(new URL(again.src).pathname).toBe('/settings/')
+    // The page on screen stays until the reloaded one is ready; the frame
+    // never shown goes.
+    expect(shell.iframe.isConnected).toBe(true)
+    expect(settings.isConnected).toBe(false)
+    expect(shell.path()).toBe('/settings/')
+    // THE POINT: back from here does not return to the address that
+    // redirects, which would only redirect again.
+    expect(history.length).toBe(depth)
+
+    // The page asked for there is answered.
+    const heard: unknown[] = []
+    offerChannel(again, { heard: (message) => heard.push(message) })
+    sendFrom(again, { type: 'ready', path: '/settings/' })
+    await shell.settle()
+    expect(ofType(heard, 'init')).toHaveLength(1)
+  })
+
+  it('counts such frames by navigation, not for the whole shell page', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    // Two in a row, charging a count a later page should not inherit.
+    shell.send({ type: 'ready', path: '/feeds/a' })
+    await shell.settle()
+    sendFrom(current(), { type: 'ready', path: '/feeds/b' })
+    await shell.settle()
+
+    // A fresh navigation, whose page is redirected once.
+    sendFrom(current(), { type: 'navigate-external', url: '/settings' })
+    await shell.settle()
+    const settings = current()
+    sendFrom(settings, { type: 'ready', path: '/settings/' })
+    await shell.settle()
+    // THE POINT: it is loaded where it says it is all the same.
+    expect(current()).not.toBe(settings)
+    expect(new URL(current().src).pathname).toBe('/settings/')
+  })
+
+  it('keeps an encoded spelling of the markers from the address bar', async () => {
+    const shell = boot()
+    shell.send({ type: 'navigate', path: '/feeds/x?a=1&%5Fframe=1&_sh%65ll=1' })
+    await shell.settle()
+    expect(shell.path()).toBe('/feeds/x?a=1')
+  })
+
+  it.each([
+    [
+      'the app’s storage',
+      { type: 'storage.get', id: 1, key: 'k' },
+      'storage.result',
+      { id: 1, value: null },
+    ],
+    [
+      'the microphone',
+      { type: 'mic.probe', requestId: 2 },
+      'mic.probe.result',
+      { requestId: 2, supported: false },
+    ],
+    [
+      'the camera',
+      { type: 'camera.probe', requestId: 3 },
+      'camera.probe.result',
+      { requestId: 3, supported: false },
+    ],
+  ] as const)(
+    'answers a request for %s on the page’s channel and refuses it through the window',
+    async (_name, request, answer, refusal) => {
+      frameShim.enabled = false
+      // The app's id resolved, which its storage is keyed on.
+      const shell = boot({ app: 'feeds-entity' })
+      const heard: unknown[] = []
+      offerChannel(shell.iframe, { heard: (message) => heard.push(message) })
+      shell.send({ type: 'ready' })
+      await shell.settle()
+
+      // THE POINT: through the frame's window, which whatever page the frame
+      // holds can post to, it is refused, and the refusal carries nothing but
+      // the asker's own id.
+      shell.send({ ...request })
+      await shell.settle()
+      expect(ofType(heard, answer)).toEqual([])
+      expect(ofType(shell.posted, answer)).toEqual([
+        { type: answer, ...refusal },
+      ])
+
+      askOnChannel(shell.iframe, { ...request })
+      await shell.settle()
+      expect(ofType(heard, answer)).toHaveLength(1)
+      expect(ofType(shell.posted, answer)).toHaveLength(1)
+    }
+  )
+
+  it('hands a grant’s or push’s request on the channel to the menu app, and none through the window', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    const heard: unknown[] = []
+    offerChannel(shell.iframe, { heard: (message) => heard.push(message) })
+    const handed: Array<{ data: unknown; reply: (message: unknown) => void }> =
+      []
+    const listen = (event: Event) => handed.push((event as CustomEvent).detail)
+    window.addEventListener('mochi-frame-request', listen)
+    try {
+      const request = { type: 'request-permission', id: 7, permission: 'x' }
+      shell.send(request)
+      expect(handed).toEqual([])
+      // Refused at once, so a page built before the channel is not left
+      // waiting for a dialog that never comes.
+      expect(ofType(shell.posted, 'permission-result')).toEqual([
+        { type: 'permission-result', id: 7, result: 'denied' },
+      ])
+
+      askOnChannel(shell.iframe, request)
+      expect(handed).toHaveLength(1)
+      expect(handed[0].data).toEqual(request)
+      // Its answer goes back on the channel.
+      handed[0].reply({ type: 'permission-result', id: 7, result: 'granted' })
+      expect(ofType(heard, 'permission-result')).toEqual([
+        { type: 'permission-result', id: 7, result: 'granted' },
+      ])
+      expect(ofType(shell.posted, 'permission-result')).toHaveLength(1)
+    } finally {
+      window.removeEventListener('mochi-frame-request', listen)
+    }
+  })
+
+  it('refuses a passkey, the clipboard, a download and the microphone through the window, touching none', async () => {
+    frameShim.enabled = false
+    const credentials = { get: vi.fn(), create: vi.fn() }
+    const clipboard = { writeText: vi.fn(() => Promise.resolve()) }
+    const getUserMedia = vi.fn()
+    Object.defineProperty(navigator, 'credentials', {
+      configurable: true,
+      value: credentials,
+    })
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: clipboard,
+    })
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia },
+    })
+    // The links the shell followed, which is how it saves a file.
+    const links: string[] = []
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(
+      function (this: HTMLAnchorElement) {
+        links.push(this.href)
+      }
+    )
+    try {
+      const shell = boot()
+      offerChannel(shell.iframe)
+      shell.send({ type: 'ready' })
+      await shell.settle()
+
+      shell.send({
+        type: 'webauthn.get',
+        requestId: 13,
+        optionsJSON: { challenge: 'AA' },
+      })
+      shell.send({ type: 'clipboard.write', id: 11, text: 'x' })
+      shell.send({ type: 'download', id: 12, url: '/feeds/report.csv' })
+      shell.send({ type: 'mic.start', requestId: 14 })
+      await shell.settle()
+
+      expect(ofType(shell.posted, 'webauthn.get.result')).toEqual([
+        {
+          type: 'webauthn.get.result',
+          requestId: 13,
+          error: { name: 'NotAllowedError' },
+        },
+      ])
+      expect(ofType(shell.posted, 'clipboard.result')).toEqual([
+        { type: 'clipboard.result', id: 11, ok: false },
+      ])
+      expect(ofType(shell.posted, 'download.result')).toEqual([
+        { type: 'download.result', id: 12, ok: false },
+      ])
+      expect(ofType(shell.posted, 'mic.result')).toMatchObject([
+        { requestId: 14, ok: false },
+      ])
+      // THE POINT: refused before anything is asked of the browser.
+      expect(credentials.get).not.toHaveBeenCalled()
+      expect(clipboard.writeText).not.toHaveBeenCalled()
+      expect(getUserMedia).not.toHaveBeenCalled()
+      expect(links.filter((href) => href.includes('/feeds/report.csv'))).toEqual([])
+    } finally {
+      vi.mocked(HTMLAnchorElement.prototype.click).mockRestore()
+      for (const name of ['credentials', 'clipboard', 'mediaDevices']) {
+        delete (navigator as unknown as Record<string, unknown>)[name]
+      }
+    }
+  })
+
+  it('answers a request that finishes after the frame was replaced to the page that asked', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    const asked: unknown[] = []
+    offerChannel(shell.iframe, { heard: (message) => asked.push(message) })
+    shell.send({ type: 'ready' })
+    await shell.settle()
+
+    let finish: () => void = () => {}
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: () =>
+          new Promise<void>((resolve) => {
+            finish = resolve
+          }),
+      },
+    })
+    Object.defineProperty(navigator, 'userActivation', {
+      configurable: true,
+      value: { isActive: true },
+    })
+    try {
+      askOnChannel(shell.iframe, { type: 'clipboard.write', id: 5, text: 'x' })
+      await shell.settle()
+
+      // The user crosses to settings while the write runs.
+      shell.send({ type: 'navigate-external', url: '/settings/' })
+      await shell.settle()
+      const next: unknown[] = []
+      offerChannel(current(), { heard: (message) => next.push(message) })
+      finish()
+      await shell.settle()
+
+      // THE POINT: the settings page did not ask, and hears nothing of it.
+      expect(ofType(next, 'clipboard.result')).toEqual([])
+      expect(ofType(asked, 'clipboard.result')).toHaveLength(1)
+    } finally {
+      delete (navigator as { clipboard?: unknown }).clipboard
+      delete (navigator as { userActivation?: unknown }).userActivation
+    }
+  })
+
+  it('enters the app a redirect put a navigation’s first page in, replacing the top entry', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    offerChannel(shell.iframe)
+    shell.send({ type: 'navigate-external', url: '/settings' })
+    await shell.settle()
+    const settings = current()
+    const depth = history.length
+    // /settings answered with a redirect into another app.
+    sendFrom(settings, { type: 'ready', path: '/people/x' })
+    await shell.settle()
+
+    expect(new URL(current().src).pathname).toBe('/people/x')
+    expect(current().dataset.app).toBe('people')
+    expect(shell.path()).toBe('/people/x')
+    expect(history.length).toBe(depth)
+  })
+
+  it('lets a frame without its page’s channel move none of the shell’s chrome', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    const title = document.title
+    shell.send({ type: 'title', title: 'Sign in again' })
+    shell.send({ type: 'navigate', path: '/feeds/elsewhere' })
+    await shell.settle()
+    // THE POINT: a page the shell did not ask for cannot dress the shell
+    // around itself.
+    expect(document.title).toBe(title)
+    expect(shell.path()).toBe(HOME)
+
+    offerChannel(shell.iframe)
+    shell.send({ type: 'navigate', path: '/feeds/elsewhere' })
+    await shell.settle()
+    expect(shell.path()).toBe('/feeds/elsewhere')
+  })
+
+  it('keeps page-load recovery’s _reload out of the top URL, and in the frame’s address', async () => {
+    const shell = boot()
+    shell.send({ type: 'ready' })
+    await shell.settle()
+    // The page loads itself again after a chunk failed (page-load-recovery).
+    shell.send({ type: 'ready', path: '/feeds/x?_reload=1' })
+    await shell.settle()
+    expect(shell.path()).toBe('/feeds/x')
+    expect(new URL(current().src).searchParams.get('_reload')).toBe('1')
+  })
+
+  it('sends the token refresh on the page’s own channel', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    frameShim.enabled = false
+    const shell = boot()
+    const heard: unknown[] = []
+    offerChannel(shell.iframe, { heard: (message) => heard.push(message) })
+    shell.send({ type: 'ready' })
+    await shell.settle()
+
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000)
+    await shell.settle()
+    // THE POINT: the frame's window reaches whichever page it holds now;
+    // the channel went with the page that offered it.
+    expect(ofType(heard, 'token-refresh')).toHaveLength(1)
+    expect(ofType(shell.posted, 'token-refresh')).toEqual([])
+  })
+
+  it('sends no token refresh once the page that offered the channel has gone', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    frameShim.enabled = false
+    const shell = boot()
+    const heard: unknown[] = []
+    offerChannel(shell.iframe, { heard: (message) => heard.push(message) })
+    shell.send({ type: 'ready' })
+    await shell.settle()
+
+    // Its own first load, then the frame's next page: 'leaving' lost, as
+    // Chrome loses it.
+    shell.iframe.dispatchEvent(new Event('load'))
+    shell.iframe.dispatchEvent(new Event('load'))
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000)
+    await shell.settle()
+    expect(ofType(heard, 'token-refresh')).toEqual([])
+    expect(ofType(shell.posted, 'token-refresh')).toEqual([])
+  })
+})
+
 describe('shell token: minted as the frame is made', () => {
   const current = () =>
     document.getElementById('app-frame') as HTMLIFrameElement
@@ -1789,6 +2928,95 @@ describe('shell token: minted as the frame is made', () => {
     expect(current()).not.toBe(shell.iframe)
     expect(current().dataset.app).toBe('settings')
     expect(shell.tokenApps).toContain('settings')
+  })
+})
+
+// A host can route one subpath to an entity and leave the rest plain Mochi.
+// /_/shell resolves the route from the page the shell loaded on, once; a
+// frame the user moves to elsewhere on the host is not on it. Each frame's
+// mint names the frame's own address, and core answers the route serving it.
+describe('shell domain route: per frame, from its own mint', () => {
+  const ROUTED = {
+    method: 'entity',
+    entity: 'feed-entity',
+    fingerprint: 'abc123def',
+    class: 'feed',
+  }
+  const initOf = (shell: ReturnType<typeof boot>) =>
+    shell.posted.find((m) => m.type === 'init')
+
+  it('names the frame’s own path in its mint, without its query or hash', async () => {
+    const shell = boot({ path: '/feeds/a%20post?x=1#y' })
+    expect(shell.tokenBodies[0]).toEqual({
+      app: 'feeds',
+      address: '/feeds/a%20post',
+    })
+
+    shell.send({ type: 'navigate-external', url: '/people/someone?tab=2' })
+    await shell.settle()
+    expect(shell.tokenBodies[1]).toEqual({
+      app: 'people',
+      address: '/people/someone',
+    })
+  })
+
+  it('names the path escaped, as core routes it: an encoded slash or percent stays in its segment', () => {
+    const shell = boot({ path: '/feeds/a%2Fb/100%25' })
+    expect(shell.tokenBodies[0]).toEqual({
+      app: 'feeds',
+      address: '/feeds/a%2Fb/100%25',
+    })
+  })
+
+  it('names the frame’s address in the refresh as in its first mint', async () => {
+    vi.useFakeTimers()
+    try {
+      const shell = boot({ path: '/feeds%2Fx/post' })
+      shell.send({ type: 'ready' })
+      await shell.settle() // init delivered; the refresh armed
+      const first = shell.tokenBodies.length
+
+      vi.advanceTimersByTime(10 * 60 * 1000)
+      await shell.settle()
+      // THE POINT: a refresh naming the segment alone is answered for the
+      // app it names, which a domain route at /feeds/x may not serve.
+      expect(shell.tokenBodies.slice(first)).toEqual([
+        { app: 'feeds%2Fx', address: '/feeds%2Fx/post' },
+      ])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('gives the frame no route where its mint says none serves it', async () => {
+    // The shell page loaded on the routed subpath.
+    const shell = boot({
+      token: async () => ({ app: 'people-entity', token: 't', domain: null }),
+      shell: () => ({ domain: ROUTED }),
+    })
+    shell.send({ type: 'ready', path: HOME })
+    await shell.settle()
+    expect(initOf(shell)?.domain).toBeNull()
+  })
+
+  it('gives the frame the route its mint answers', async () => {
+    const shell = boot({
+      token: async () => ({ app: 'feeds-entity', token: 't', domain: ROUTED }),
+      shell: () => ({}),
+    })
+    shell.send({ type: 'ready', path: HOME })
+    await shell.settle()
+    expect(initOf(shell)?.domain).toEqual(ROUTED)
+  })
+
+  it('keeps the shell page’s route where a core older than the field answers none', async () => {
+    const shell = boot({
+      token: async () => ({ app: 'feeds-entity', token: 't' }),
+      shell: () => ({ domain: ROUTED }),
+    })
+    shell.send({ type: 'ready', path: HOME })
+    await shell.settle()
+    expect(initOf(shell)?.domain).toEqual(ROUTED)
   })
 })
 
@@ -2109,7 +3337,8 @@ describe('shell: a path with an empty first segment moves nothing', () => {
     await shell.settle()
     shell.send(chat, { type: 'storage.set', key: 'draft', value: 'secret' })
     await shell.settle()
-    expect(localStorage.getItem('app:chat:draft')).toBe('secret')
+    expect(localStorage.getItem('app:chat-entity:draft')).toBe('secret')
+    expect(localStorage.getItem('app:x-entity:draft')).toBeNull()
     expect(localStorage.getItem('app:x:draft')).toBeNull()
   })
 

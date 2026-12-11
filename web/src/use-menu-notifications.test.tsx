@@ -402,3 +402,27 @@ describe('useMenuNotifications reads the list once per load', () => {
     }
   })
 })
+
+// The socket's token is the notifications app's on a domain whose route covers
+// /notifications too: asked for by service, with the path beside it for a core
+// that predates asking by service.
+describe('useMenuNotifications asks for its socket token by service', () => {
+  beforeEach(() => {
+    FrameSocket.last = null
+    vi.stubGlobal('WebSocket', FrameSocket)
+    vi.mocked(menuFetch).mockImplementation(async () => ({ data: [] }))
+  })
+
+  it('names the notifications service and its path', async () => {
+    window.history.pushState({}, '', '/feeds')
+    renderHook(() => useMenuNotifications(), { wrapper })
+    await waitFor(() => expect(FrameSocket.last).not.toBeNull())
+    const calls = vi.mocked(fetch).mock.calls
+    const mints = calls.filter(([url]) => String(url) === '/_/token')
+    expect(mints).toHaveLength(1)
+    expect(JSON.parse(String(mints[0][1]?.body))).toEqual({
+      app: 'notifications',
+      service: 'notifications',
+    })
+  })
+})

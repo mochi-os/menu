@@ -5,6 +5,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, it, expect, vi, afterEach } from 'vitest'
+import { frameShim } from './test/frame-shim'
 
 // public/shell.js runs in the top-level shell window, outside the React tree
 // and outside the bundler, so it is loaded here as source and evaluated
@@ -158,11 +159,41 @@ const resultOf = (posted: Record<string, unknown>[]) =>
   posted.find((m) => m.type === 'camera.result')
 
 afterEach(() => {
+  frameShim.enabled = true
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
 
 describe('shell camera bridge', () => {
+  // As Chrome has it, the page navigating its own frame says 'leaving' with
+  // no source, and its load ends it; a heard 'leaving' does the same.
+  it('stops the camera when its page leaves the frame', async () => {
+    const shell = boot({ granted: false, consent: true })
+    await shell.start()
+    shell.send({ type: 'camera.start', requestId: 21 })
+    await shell.settle()
+    expect((resultOf(shell.posted) as Record<string, unknown>).ok).toBe(true)
+
+    shell.send({ type: 'leaving' })
+    await shell.settle()
+    // THE POINT: the light goes out with the page, not with the next page's
+    // ready.
+    expect(shell.track.stop).toHaveBeenCalled()
+  })
+
+  it('opens nothing for camera.start through the frame’s window', async () => {
+    frameShim.enabled = false
+    const shell = boot({ granted: true, consent: true })
+    await shell.start()
+    shell.send({ type: 'camera.start', requestId: 22 })
+    await shell.settle()
+    const result = resultOf(shell.posted) as Record<string, unknown>
+    expect(result).toMatchObject({ requestId: 22, ok: false })
+    // THE POINT: refused before any grant is checked or device opened.
+    expect(shell.gum).not.toHaveBeenCalled()
+    expect(shell.checks).toEqual([])
+  })
+
   it('refuses without the camera grant and without consent', async () => {
     const shell = await (async () => {
       const s = boot({ granted: false, consent: false })

@@ -3,11 +3,8 @@
 // This file is part of Mochi, licensed under the GNU AGPL v3 with the
 // Mochi Application Interface Exception - see license.txt and license-exception.md.
 import path from 'path'
-import { defineConfig, type Plugin } from 'vite'
-import react from '@vitejs/plugin-react-swc'
-import { lingui } from '@lingui/vite-plugin'
-import { mochiPlugin } from '@mochi/web/vite'
-import tailwindcss from '@tailwindcss/vite'
+import { type Plugin } from 'vite'
+import configuration from '@mochi/web/configuration/vite'
 import fs from 'fs'
 import { shellPage } from './src/shell-page'
 
@@ -37,29 +34,15 @@ function shellScript(): Plugin {
   }
 }
 
-export default defineConfig({
-  base: './',
-  plugins: [
-    // The shell page itself, never in the frame: native modules (see
-    // mochiPlugin's frame option); core loads its entry as one. shared: it
-    // also hosts React's shared files, which the shell carries to every app's
-    // frame, so the browser keeps one copy for all of them (shell.js).
-    mochiPlugin({ frame: false, shared: true }),
-    react({
-      plugins: [['@lingui/swc-plugin', {}]],
-    }),
-    lingui(),
-    tailwindcss(),
-    shellScript(),
-  ],
-  resolve: {
-    alias: {
-      '@': path.resolve(__dirname, './src'),
-    },
-  },
-  build: {
-    rollupOptions: {
-      input: path.resolve(__dirname, 'index.html'),
-    },
-  },
+// The shell page itself, never in the frame: native modules (see mochiPlugin's
+// frame option); core loads its entry as one. shared: it also hosts React's
+// shared files, which the shell carries to every app's frame, so the browser
+// keeps one copy for all of them (shell.js). The menu has no routes of its
+// own, so no router plugin.
+export default configuration({
+  directory: __dirname,
+  frame: false,
+  shared: true,
+  router: false,
+  plugins: [shellScript()],
 })

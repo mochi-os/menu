@@ -15,8 +15,7 @@
     var currentAppPath = getAppNameFromPath(framePath(window.location.pathname));
     // Server-resolved entity id of the loaded app, set by fetchToken; null
     // until the first token resolves and during cross-app navigation.
-    // Permission checks key on this; localStorage namespacing keys on
-    // currentAppPath.
+    // Permission checks and the app's localStorage namespace key on this.
     var currentAppEntity = null;
 
     // Entries the shell itself pushed. navigate-back may not pop past them.
@@ -31,10 +30,18 @@
         // would swallow the user's next back or forward.
         restoring = false;
         shellHistoryDepth++;
-        history.pushState({ depth: shellHistoryDepth }, '', path);
+        history.pushState({ depth: shellHistoryDepth }, '', historyPath(path));
     }
     function historyReplace(path) {
-        history.replaceState({ depth: shellHistoryDepth }, '', path);
+        history.replaceState({ depth: shellHistoryDepth }, '', historyPath(path));
+    }
+    // An address as the address bar shows it: without page-load recovery's
+    // _reload, which marks the one load it was made for (lib/web,
+    // page-load-recovery.ts), and kept, would skip a later page's recovery.
+    function historyPath(path) {
+        return String(path).replace(/([?&])_reload=[^&#]*(&?)/g, function(match, before, after) {
+            return after ? before : '';
+        }).replace(/\?(#|$)/, '$1');
     }
     function historyDepthRestore() {
         var state = history.state;
@@ -79,6 +86,21 @@
     // cache, rather than from the network on every page view. A shell older
     // than the bridge names no frame, and the page loads its code itself.
     var FRAME_NAME = 'mochi:bridge';
+    // The secret each frame's address carries (_frame, shellSrc), which the
+    // page the shell asked for offers back with its own channel (iframe-shim.js,
+    // 'frame'): a page a redirect or the frame's own navigation put there has
+    // an address without it. One for each frame, never shared: a page of any
+    // app this shell has loaded holds its own frame's, which opens no other.
+    var frameSecrets = new WeakMap();
+    function frameSecret() {
+        var bytes = crypto.getRandomValues(new Uint8Array(16));
+        var text = '';
+        for (var i = 0; i < bytes.length; i++) text += (bytes[i] + 256).toString(16).slice(1);
+        return text;
+    }
+    // How many frames in a row have been made for pages that came without
+    // their frame's secret (frameUnproven), this one included.
+    var frameTries = new WeakMap();
     // The value of the root app's frame's second stamp (stampFrame). Set
     // here, before the first frame is made and stamped.
     var ROOT_STAMP = 'true';
@@ -86,7 +108,8 @@
     // Create the initial iframe — derive src from current URL. shellSrc also
     // sheds any _shell a polluted bookmark or stale address bar carries.
     var initialPath = framePath(window.location.pathname + window.location.search + window.location.hash);
-    var initialSrc = shellSrc(initialPath);
+    var initialSecret = frameSecret();
+    var initialSrc = shellSrc(initialPath, initialSecret);
     var container = document.getElementById('app-container');
     var iframe = document.createElement('iframe');
     iframe.id = 'app-frame';
@@ -97,6 +120,7 @@
     // frame is replaced.
     stampFrame(iframe, initialPath);
     iframe.name = FRAME_NAME;
+    frameSecrets.set(iframe, initialSecret);
     iframe.src = initialSrc;
     watchFrame(iframe);
     container.appendChild(iframe);
@@ -105,7 +129,7 @@
     // timers capture it and bail when it has moved, since a late response names
     // the previous app.
     var navigationEpoch = 0;
-    var navigating = false; // true during cross-app navigation (blocks storage requests)
+    var navigating = false; // true during cross-app navigation (completeTransition clears it)
     var progressBar = document.getElementById('shell-progress');
 
     // --- Locale state ---
@@ -113,9 +137,22 @@
 
     // --- Language state ---
     // BCP 47 tag (e.g. "en", "fr", "zh-Hant") for the active i18n catalog.
-    // Sourced from /_/shell init data; updated when an app broadcasts
-    // language-set so all open iframes pick up the change without a reload.
+    // Sourced from /_/shell init data; re-read from /_/shell when an app
+    // reports language-set, so all open iframes pick up the change without a
+    // reload.
     var currentLanguage = null;
+    // The direction core says currentLanguage is written in, "rtl" or "ltr",
+    // or null from a core older than the field, when the shell and the apps
+    // judge by their own lists.
+    var currentDirection = null;
+    // Counts the re-reads language-set starts: only the last one's answer is
+    // installed, so an earlier read answered late cannot put back the
+    // language the user has just changed from.
+    var languageReads = 0;
+
+    function direction_valid(value) {
+        return value === 'rtl' || value === 'ltr';
+    }
 
     // Lowercase BCP 47, matching core's valid(tag, "locale") so the two agree
     // on what a language is, plus a length bound core's pattern lacks - its
@@ -227,6 +264,44 @@
         }).catch(function() {
             // Keep the locale installed at page load.
         });
+    }
+
+    // Re-reads the server's language after an app reports a change, as
+    // refreshLocale does the locale: the app has saved the preference, and
+    // only the server's copy, with the direction core says it is written in,
+    // reaches the shell's own page and every iframe. Taken as the app posted
+    // it, any app could put every other app, and the shell's own layout, into
+    // a language of its choosing for the rest of the session.
+    function refreshLanguage() {
+        var read = ++languageReads;
+        return fetch('/_/shell', {
+            method: 'POST',
+            credentials: 'same-origin'
+        }).then(function(r) {
+            return r.ok ? r.json() : null;
+        }).then(function(data) {
+            if (read !== languageReads) return;
+            if (!data || !language_valid(data.language)) return;
+            currentLanguage = data.language;
+            currentDirection = direction_valid(data.direction) ? data.direction : null;
+            postToIframe({ type: 'language-change', language: currentLanguage, direction: currentDirection });
+            try { localStorage.setItem('mochi:language', currentLanguage); } catch (e) {}
+            applyShellDirection();
+        }).catch(function() {
+            // Keep the language installed until now.
+        });
+    }
+
+    // Turn the shell page's own direction to the language's, so #menu's
+    // logical positioning lands on the correct visual side without a reload:
+    // as core says it, or by the shell's own list from a core that does not.
+    function applyShellDirection() {
+        var rtl = { ar:1, he:1, iw:1, fa:1, ur:1, ps:1, sd:1, ckb:1, yi:1, dv:1 };
+        var lang = (currentLanguage || 'en').toLowerCase();
+        var isRtl = currentDirection ? currentDirection === 'rtl'
+            : (lang === 'en-x-pseudo-rtl' || !!rtl[lang.split('-')[0]]);
+        document.documentElement.lang = lang;
+        document.documentElement.dir = isRtl ? 'rtl' : 'ltr';
     }
 
     function clearThemeVars() {
@@ -386,20 +461,30 @@
         progressBar.style.opacity = '0';
     }
 
-    // Remove every _shell parameter, including re-serialized forms such as
-    // _shell=%5B1%2C1%5D: the marker is shell-private and must not reach the
-    // address bar or be tagged twice.
+    // Remove every _shell and _frame parameter, including re-serialized forms
+    // such as _shell=%5B1%2C1%5D: the markers are shell-private and must not
+    // reach the address bar or be tagged twice.
     function stripShell(url) {
-        return url.replace(/[?&]_shell=[^&#]*/g, function(match) {
-            return match.charAt(0) === '?' ? '?' : '';
-        }).replace(/\?&/, '?').replace(/\?(#|$)/, '$1');
+        var cut = url.indexOf('#');
+        var hash = cut >= 0 ? url.slice(cut) : '';
+        var rest = cut >= 0 ? url.slice(0, cut) : url;
+        var start = rest.indexOf('?');
+        if (start < 0) return url;
+        // By name as the server and the page's shim read it, so an encoded
+        // spelling (%5Fframe) goes too.
+        var kept = rest.slice(start + 1).split('&').filter(function(pair) {
+            var name = pair.split('=')[0];
+            try { name = decodeURIComponent(name.replace(/\+/g, ' ')); } catch (e) { return true; }
+            return pair !== '' && name !== '_shell' && name !== '_frame';
+        });
+        return rest.slice(0, start) + (kept.length > 0 ? '?' + kept.join('&') : '') + hash;
     }
 
     // Tag an iframe URL with _shell=1 so the server can identify it as an
     // iframe load even when the browser doesn't send Sec-Fetch-Dest. The tag
     // goes before any fragment — appended after one it becomes part of the
     // hash and the server never sees it.
-    function shellSrc(url) {
+    function shellSrc(url, secret) {
         url = stripShell(url);
         var hash = '';
         var cut = url.indexOf('#');
@@ -407,7 +492,7 @@
             hash = url.slice(cut);
             url = url.slice(0, cut);
         }
-        return url + (url.indexOf('?') >= 0 ? '&' : '?') + '_shell=1' + hash;
+        return url + (url.indexOf('?') >= 0 ? '&' : '?') + '_shell=1&_frame=' + secret + hash;
     }
 
     // Whether the mounted page holds edits it has not saved, as it last said.
@@ -417,18 +502,37 @@
     var unsaved = false;
     // The navigation held while the page asks its user, run on its answer.
     var leavePending = null;
+    // When the page last answered "stay", and how long after it another
+    // attempt to leave is taken as the user insisting.
+    var leaveRefused = 0;
+    var LEAVE_INSIST_MS = 10000;
+
+    // Whether an attempt to leave now goes through without asking: one is
+    // already being asked, or the page refused one moments ago. A page that
+    // never answers, or answers every request at once with "stay" without
+    // showing its user anything, cannot then hold the user: their second
+    // attempt always wins.
+    function leaveInsisted() {
+        return !!leavePending || (leaveRefused > 0 && Date.now() - leaveRefused < LEAVE_INSIST_MS);
+    }
+
+    // Let the page's edits go: nothing is held, asked or remembered.
+    function leaveForced() {
+        leavePending = null;
+        leaveRefused = 0;
+        unsaved = false;
+    }
 
     // Run a navigation that replaces the frame, asking the page first while it
-    // holds unsaved edits. A second attempt while one is being asked goes
-    // through, so a page that never answers cannot trap the user.
+    // holds unsaved edits. A second attempt while one is being asked, or soon
+    // after the page said stay, goes through (leaveInsisted).
     function guardLeave(go) {
         if (!unsaved) {
             go();
             return;
         }
-        if (leavePending) {
-            leavePending = null;
-            unsaved = false;
+        if (leaveInsisted()) {
+            leaveForced();
             go();
             return;
         }
@@ -444,25 +548,32 @@
         var container = iframe.parentNode;
 
         // The page that held unsaved edits is going; nothing is held for the next.
-        unsaved = false;
-        leavePending = null;
+        leaveForced();
 
         // Forget sidebar presence until the new app announces whether it has
         // a sidebar via postMessage. Kept, the old app's answer would describe
         // the new one; reset to false, the menu would take the shape of an app
         // without one until the new app said otherwise.
         setSidebarPresent(null);
-        // Clean up any previous stale iframe
-        if (staleIframe && staleIframe.parentNode) {
-            fetchAbortFrame(staleIframe);
-            staleIframe.parentNode.removeChild(staleIframe);
-        }
+        if (staleIframe && staleIframe.parentNode && iframe.style.visibility === 'hidden') {
+            // A navigation is in flight and its frame was never shown (a
+            // second navigation, or its page came by a redirect): that frame
+            // goes, and the page on screen stays until the next is ready.
+            fetchAbortFrame(iframe);
+            if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+        } else {
+            // Clean up any previous stale iframe
+            if (staleIframe && staleIframe.parentNode) {
+                fetchAbortFrame(staleIframe);
+                staleIframe.parentNode.removeChild(staleIframe);
+            }
 
-        // Dim and disable the current iframe while the new one loads
-        staleIframe = iframe;
-        staleIframe.style.opacity = '0.6';
-        staleIframe.style.pointerEvents = 'none';
-        staleIframe.removeAttribute('id');
+            // Dim and disable the current iframe while the new one loads
+            staleIframe = iframe;
+            staleIframe.style.opacity = '0.6';
+            staleIframe.style.pointerEvents = 'none';
+            staleIframe.removeAttribute('id');
+        }
 
         setImmersive(false);   // never carry immersive chrome-hiding across an app navigation
         setOverlay(false);     // nor the previous app's overlay over the menu
@@ -477,7 +588,9 @@
         next.style.visibility = 'hidden';
         stampFrame(next, newSrc);
         next.name = FRAME_NAME;
-        next.src = shellSrc(newSrc);
+        var secret = frameSecret();
+        frameSecrets.set(next, secret);
+        next.src = shellSrc(newSrc, secret);
         watchFrame(next);
         frameMint(next);
         container.insertBefore(next, staleIframe);
@@ -493,7 +606,7 @@
         // The flag is cleared here and nowhere else, and only by the
         // transition that owns it. It used to be cleared by the 'ready'
         // message, which any iframe may send at any time - so any app could
-        // turn off the guard that ten handlers depend on. An app that
+        // turn off the guard the handlers below depend on. An app that
         // withheld 'ready' could then reach the same state through the
         // watchdog, which fired against whatever navigation was in flight
         // rather than the one it was armed for.
@@ -601,13 +714,20 @@
 
     // --- Token management ---
 
-    function fetchToken(appName) {
+    // The token for appName's page. address, the frame's own address as the
+    // browser sends it (frameAddress), names the app core routes it to, and
+    // asks for the domain route serving it as well (the answer's domain, null
+    // where none does): per frame, as the page the shell first loaded on says
+    // nothing of the path the user has moved to since.
+    function fetchToken(appName, address) {
         var epoch = navigationEpoch;
+        var body = { app: appName };
+        if (typeof address === 'string' && address.charAt(0) === '/') body.address = address;
         return fetch('/_/token', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             credentials: 'same-origin'
-        ,   body: JSON.stringify({ app: appName })
+        ,   body: JSON.stringify(body)
         }).then(function(r) {
             if (!r.ok) throw new Error('Token fetch failed');
             return r.json();
@@ -618,9 +738,15 @@
             // under the NEW epoch, and its late answer would otherwise become
             // the mounted app's identity for every permission gate.
             if (data.app && epoch === navigationEpoch && appName === currentAppPath) {
+                if (currentAppEntity !== data.app) storageUsed = -1;
                 currentAppEntity = data.app;
                 // Expose for menu app (e.g. subscribe-notifications needs entity ID)
                 setShellAppId(data.app);
+                // The app's storage is keyed on the id: what the path kept
+                // moves to it, and what asked before it was known is
+                // answered now.
+                storageMove();
+                storageDrain();
             }
             return data;
         });
@@ -632,12 +758,33 @@
         // but we refresh periodically to handle session invalidation gracefully.
         var epoch = navigationEpoch;
         tokenRefreshTimer = setTimeout(function() {
+            tokenRefreshTimer = null;
             if (epoch !== navigationEpoch) return;
-            fetchToken(appName).then(function(data) {
+            // The page the token goes to: one that leaves its frame while the
+            // fetch is in flight takes it nowhere (frameLeft).
+            var frame = iframe;
+            if (!frame) return;
+            var page = frameState(frame).page;
+            // Asked for the frame's address, as its first token was: the
+            // segment alone can name another app than the route serving it.
+            fetchToken(appName, frameAddress(frame)).then(function(data) {
                 // Navigated while the fetch was in flight: this token belongs
                 // to the previous app, and the current iframe must not see it.
                 if (epoch !== navigationEpoch) return;
-                postToIframe({ type: 'token-refresh', token: data.token || '', asset: data.asset || '' });
+                // The frame was replaced in the same app: its own 'ready'
+                // arms its refresh, unless its mint failed, when this one
+                // carries on for it.
+                if (frame !== iframe) {
+                    if (!tokenRefreshTimer) scheduleTokenRefresh(appName);
+                    return;
+                }
+                if (frameState(frame).page !== page) return;
+                // On the page's own channel, which no page the frame loads
+                // after it can hear: a page without one is handed nothing,
+                // and the next to say ready arms the refresh again.
+                var channel = frameState(frame).channel;
+                if (!channel) return;
+                channel.postMessage({ type: 'token-refresh', token: data.token || '', asset: data.asset || '' });
                 scheduleTokenRefresh(appName);
             }).catch(function() {
                 // Token refresh failed — session may be expired
@@ -654,6 +801,22 @@
         if (iframe && iframe.contentWindow) {
             iframe.contentWindow.postMessage(msg, '*');
         }
+    }
+
+    // What only the page that offered the frame's channel may hear: its token,
+    // and the answers to what it asks of the app's storage, the clipboard,
+    // downloads, passkeys, the microphone and the camera (frameRequest). The
+    // frame's window reaches whatever page the frame holds now; the channel
+    // goes with the page that offered it.
+    function postToPage(msg, transfer) {
+        postToChannel(iframe ? frameState(iframe).channel : null, msg, transfer);
+    }
+
+    // On the channel a request came on: an answer that comes late - a
+    // passkey ceremony, a download, a grant's consent - reaches the page that
+    // asked, or nobody once it has gone, never the page the frame holds now.
+    function postToChannel(channel, msg, transfer) {
+        if (channel) channel.postMessage(msg, transfer || []);
     }
 
     // What the mounted frame was last told of the appearance and the colour
@@ -681,10 +844,11 @@
     }
 
     // The frame's init carries both values whole.
-    function postInit(msg) {
+    // On the page's own channel: it carries the token and who is signed in.
+    function postInit(msg, channel) {
         postedAppearance = msg.theme;
         postedColorTheme = JSON.stringify(msg.colorTheme || null);
-        postToIframe(msg);
+        channel.postMessage(msg);
     }
 
     window.addEventListener('mochi-sidebar-toggle', function() {
@@ -706,27 +870,75 @@
 
     // --- localStorage proxy (namespaced by app ID) ---
 
-    var storagePrefix = 'app:' + currentAppPath + ':';
+    // An app's keys are kept under 'app:<id>:', the id /_/token answers for
+    // its frame (currentAppEntity): the same for every address the app is
+    // reached by, its own path or a direct entity URL, where the URL's first
+    // segment is the entity's. An id holds no ':' either, which a segment
+    // may. Until it is known a request waits (storageWaiting).
+    function storagePrefix() {
+        return 'app:' + currentAppEntity + ':';
+    }
+    // The namespace of shells before the id, 'app:<first path segment>:'. Its
+    // keys move to the id's prefix once the id is known (storageMove), so
+    // what a user set survives the change and nothing reads the old prefix.
+    var storageLegacy = 'app:' + currentAppPath + ':';
     // Characters this app holds under its prefix, summed on first use and
     // kept current by set/remove. STORAGE_MAXIMUM bounds one write; this
     // bounds the app, so the origin's pool cannot be filled with a few
     // hundred writes to fresh keys.
     var STORAGE_APP_MAXIMUM = 256 * 1024;
     var storageUsed = -1;
+    // Requests made before the frame's app id was known, each with the
+    // channel it came on, answered in order once it is (storageDrain). Bounded:
+    // a get left out times out in the page, which reads that as unknown, not
+    // as nothing stored.
+    var storageWaiting = [];
+    var STORAGE_WAITING_MAXIMUM = 100;
 
     function storageSelect(app) {
-        storagePrefix = 'app:' + app + ':';
+        storageLegacy = 'app:' + app + ':';
+        storageUsed = -1;
+        storageWaiting = [];
+    }
+
+    // Moves this app's keys from the path's prefix, where shells before the
+    // id kept them, to the id's, once the id is known. A key the id's prefix
+    // already holds was written since and is kept; the old copy goes either
+    // way. One that cannot be written (the pool is full) stays where it was,
+    // to move on a later load. Once a browser's keys have moved there is
+    // nothing under the old prefix to find.
+    function storageMove() {
+        var prefix = storagePrefix();
+        if (prefix === storageLegacy) return;
+        try {
+            var names = [];
+            for (var i = 0; i < localStorage.length; i++) {
+                var name = localStorage.key(i);
+                if (name && name.indexOf(storageLegacy) === 0) names.push(name);
+            }
+            for (var n = 0; n < names.length; n++) {
+                var key = names[n].slice(storageLegacy.length);
+                var value = localStorage.getItem(names[n]);
+                try {
+                    if (value !== null && localStorage.getItem(prefix + key) === null) {
+                        localStorage.setItem(prefix + key, value);
+                    }
+                    localStorage.removeItem(names[n]);
+                } catch(e) { /* left for a later load */ }
+            }
+        } catch(e) { /* ignore */ }
         storageUsed = -1;
     }
 
     function storageUsage() {
         if (storageUsed >= 0) return storageUsed;
         var total = 0;
+        var prefix = storagePrefix();
         try {
             for (var i = 0; i < localStorage.length; i++) {
                 var name = localStorage.key(i);
-                if (name && name.indexOf(storagePrefix) === 0) {
-                    total += name.length - storagePrefix.length + (localStorage.getItem(name) || '').length;
+                if (name && name.indexOf(prefix) === 0) {
+                    total += name.length - prefix.length + (localStorage.getItem(name) || '').length;
                 }
             }
         } catch(e) { /* ignore */ }
@@ -738,15 +950,48 @@
         return typeof data.key === 'string' && data.key.length <= STORAGE_MAXIMUM;
     }
 
-    function handleStorageGet(data) {
-        if (navigating) return;
+    // A storage request from the page in the shell's frame, on that page's
+    // channel, the only one the channel handler hears: run now, or held
+    // until the app's id is known. A cross-app navigation holds it too
+    // rather than refusing it: the frame is already the incoming app's, and
+    // the id is cleared until that app's own is known, so nothing it asks
+    // reaches the outgoing app's values, while a page that reads its storage
+    // as it loads is answered instead of waiting out its read.
+    function storageRequest(data, channel) {
+        if (!currentAppEntity) {
+            if (storageWaiting.length < STORAGE_WAITING_MAXIMUM) storageWaiting.push({ data: data, channel: channel });
+            return;
+        }
+        storageRun(data, channel);
+    }
+
+    // Only while the page that asked is still the frame's: one that has
+    // gone, or whose frame was replaced, is answered nothing.
+    function storageDrain() {
+        var waiting = storageWaiting;
+        storageWaiting = [];
+        var current = iframe ? frameState(iframe).channel : null;
+        for (var i = 0; i < waiting.length; i++) {
+            if (current && waiting[i].channel === current) storageRun(waiting[i].data, waiting[i].channel);
+        }
+    }
+
+    function storageRun(data, channel) {
+        switch (data.type) {
+            case 'storage.get': handleStorageGet(data, channel); break;
+            case 'storage.set': handleStorageSet(data); break;
+            case 'storage.remove': handleStorageRemove(data); break;
+        }
+    }
+
+    function handleStorageGet(data, channel) {
         var value = null;
         if (storageKey(data)) {
             try {
-                value = localStorage.getItem(storagePrefix + data.key);
+                value = localStorage.getItem(storagePrefix() + data.key);
             } catch(e) { /* ignore */ }
         }
-        postToIframe({
+        postToChannel(channel, {
             type: 'storage.result',
             id: data.id,
             value: value
@@ -754,14 +999,13 @@
     }
 
     function handleStorageSet(data) {
-        if (navigating) return;
         if (!storageKey(data) || typeof data.value !== 'string') return;
         // localStorage is one pool for the whole origin, shared with every
         // other app's namespace and with the shell's own keys. Uncapped, one
         // app can fill it and every later write anywhere fails silently.
         if (data.key.length + data.value.length > STORAGE_MAXIMUM) return;
         try {
-            var name = storagePrefix + data.key;
+            var name = storagePrefix() + data.key;
             var existing = localStorage.getItem(name);
             var next = storageUsage() - (existing === null ? 0 : data.key.length + existing.length)
                 + data.key.length + data.value.length;
@@ -772,9 +1016,9 @@
     }
 
     function handleStorageRemove(data) {
-        if (navigating || !storageKey(data)) return;
+        if (!storageKey(data)) return;
         try {
-            var name = storagePrefix + data.key;
+            var name = storagePrefix() + data.key;
             var existing = localStorage.getItem(name);
             localStorage.removeItem(name);
             if (existing !== null && storageUsed >= 0) storageUsed -= data.key.length + existing.length;
@@ -787,7 +1031,7 @@
 
     var CLIPBOARD_MAXIMUM = 256 * 1024;
 
-    function handleClipboardWrite(data) {
+    function handleClipboardWrite(data, channel) {
         if (navigating) return;
         var id = data.id;
         // The top document may be allowed to write without a gesture where
@@ -799,19 +1043,22 @@
             && !!(activation && activation.isActive);
         if (allowed && navigator.clipboard && navigator.clipboard.writeText) {
             navigator.clipboard.writeText(data.text).then(function() {
-                postToIframe({ type: 'clipboard.result', id: id, ok: true });
+                postToChannel(channel, { type: 'clipboard.result', id: id, ok: true });
             }).catch(function() {
-                postToIframe({ type: 'clipboard.result', id: id, ok: false });
+                postToChannel(channel, { type: 'clipboard.result', id: id, ok: false });
             });
         } else {
-            postToIframe({ type: 'clipboard.result', id: id, ok: false });
+            postToChannel(channel, { type: 'clipboard.result', id: id, ok: false });
         }
     }
 
     // Download on the app's behalf: the sandboxed iframe cannot save (<a
-    // download> and blob clicks are ignored); the top window fetches with
-    // cookies and saves.
-    function handleDownload(data) {
+    // download> and blob clicks are ignored), so the top window follows a
+    // link to the file, which the browser fetches with cookies and saves. A
+    // link and not the file's bytes as a blob: a browser embedded in an app
+    // (an Android WebView) hands a download to that app by its address, and
+    // a blob's address means nothing outside the page.
+    function handleDownload(data, channel) {
         if (navigating) return;
         var id = data.id;
         var url;
@@ -824,29 +1071,34 @@
         var currentApp = iframe && iframe.dataset ? (iframe.dataset.app || '') : '';
         if (!currentApp || !url || url.origin !== window.location.origin ||
                 getAppNameFromPath(url.pathname) !== currentApp) {
-            postToIframe({ type: 'download.result', id: id, ok: false });
+            postToChannel(channel, { type: 'download.result', id: id, ok: false });
             return;
         }
-        fetch(url.href, { credentials: 'same-origin' }).then(function(r) {
-            if (!r.ok) throw new Error('HTTP ' + r.status);
-            return r.blob();
-        }).then(function(blob) {
-            var objectUrl = URL.createObjectURL(blob);
+        // The browser follows a link wherever its answer redirects, with the
+        // session cookie, so an app's action answering with a redirect would
+        // send the user's credentialed request to another app's action or a
+        // core endpoint, silently, as often as the app asked. A link cannot
+        // refuse a redirect, so the address is asked first, refusing one as
+        // the fetch bridge does (redirect: 'manual' answers it as an opaque
+        // redirect, unfollowed). A download that legitimately redirects
+        // within its app is asked for again by the page at the final
+        // address. A probe that fails says nothing of the answer, and the
+        // link is not followed either.
+        fetch(url.href, { method: 'HEAD', redirect: 'manual', credentials: 'same-origin' }).then(function(response) {
+            if (!response || response.type === 'opaqueredirect') {
+                postToChannel(channel, { type: 'download.result', id: id, ok: false });
+                return;
+            }
             var a = document.createElement('a');
-            a.href = objectUrl;
+            a.href = url.href;
             a.download = data.name || '';
             a.style.display = 'none';
             document.body.appendChild(a);
             a.click();
-            // Delay cleanup so the browser resolves the blob URL before it's
-            // revoked; revoking immediately races with the download.
-            setTimeout(function() {
-                document.body.removeChild(a);
-                URL.revokeObjectURL(objectUrl);
-            }, 1000);
-            postToIframe({ type: 'download.result', id: id, ok: true });
+            document.body.removeChild(a);
+            postToChannel(channel, { type: 'download.result', id: id, ok: true });
         }).catch(function() {
-            postToIframe({ type: 'download.result', id: id, ok: false });
+            postToChannel(channel, { type: 'download.result', id: id, ok: false });
         });
     }
 
@@ -854,11 +1106,11 @@
     // behalf. Structured cloning carries the Blob across the sandbox boundary;
     // nothing is fetched, so unlike handleDownload there is no proxy risk —
     // the bytes came from the app itself.
-    function handleDownloadContent(data) {
+    function handleDownloadContent(data, channel) {
         if (navigating) return;
         var id = data.id;
         if (!(data.blob instanceof Blob)) {
-            postToIframe({ type: 'download.result', id: id, ok: false });
+            postToChannel(channel, { type: 'download.result', id: id, ok: false });
             return;
         }
         var objectUrl = URL.createObjectURL(data.blob);
@@ -874,7 +1126,7 @@
             document.body.removeChild(a);
             URL.revokeObjectURL(objectUrl);
         }, 1000);
-        postToIframe({ type: 'download.result', id: id, ok: true });
+        postToChannel(channel, { type: 'download.result', id: id, ok: true });
     }
 
     // Fetch bridge: the iframe's opaque origin makes every request it sends to
@@ -1055,12 +1307,14 @@
     // as it goes, and the frame fires 'load' for every page after its first.
     // `answered` is whether this page's 'ready' was answered; `page` counts
     // the pages that have gone, so an answer still being prepared for one
-    // never reaches the next; `loads` counts the frame's loads.
+    // never reaches the next; `loads` counts the frame's loads; `channel` is
+    // the page's own, offered with the frame's secret ('frame'), the one way
+    // its token reaches it.
     var frameStates = new WeakMap();
     function frameState(frame) {
         var state = frameStates.get(frame);
         if (!state) {
-            state = { answered: false, page: 0, loads: 0, ports: [] };
+            state = { answered: false, page: 0, loads: 0, ports: [], channel: null };
             frameStates.set(frame, state);
         }
         return state;
@@ -1075,20 +1329,52 @@
         // An unstamped frame gets no token: 'ready' refuses it too.
         if (app === null) return;
         var state = frameState(frame);
-        state.token = fetchToken(app);
+        state.token = fetchToken(app, frameAddress(frame));
         // Settled by 'ready', if it comes; a frame replaced first wastes it.
         state.token.catch(function() {});
     }
 
+    // The address a frame was made for as core routes a request for it: the
+    // path alone, escaped as the browser sends it, for the domain route
+    // /_/token resolves (fetchToken). Decoded, an encoded slash in a segment
+    // would read as a separator, which core's routing never takes it for.
+    function frameAddress(frame) {
+        try {
+            return new URL(stripShell(frame.getAttribute('src') || ''), window.location.href).pathname;
+        } catch (e) {
+            return '';
+        }
+    }
+
     // The page in this frame has gone. Its requests end now, before the next
     // page can listen for their answers, and the token refresh stops: it
-    // posts to whatever page the frame holds.
-    function frameLeft(frame) {
-        frameState(frame).page++;
-        fetchAbortFrame(frame);
+    // posts to whatever page the frame holds. At the frame's load (loaded),
+    // the page now in it may be the one that asked for some of them: a page
+    // asks for its scripts as it parses, before its load, and 'leaving' from
+    // the page before is not always heard (Chrome delivers a message posted
+    // as a page goes with no source, which the handler cannot take as the
+    // frame's). It is told which ended, by their ids alone, and asks again
+    // for its own; whatever page it is learns nothing else.
+    function frameLeft(frame, loaded) {
+        var state = frameState(frame);
+        state.page++;
+        // Its microphone and camera end with it, told on its own channel
+        // while that is open, rather than running for no page.
+        if (frame === iframe) {
+            abortMicSession();
+            abortCameraSession();
+        }
+        if (state.channel) {
+            state.channel.close();
+            state.channel = null;
+        }
+        var ended = fetchAbortFrame(frame);
         if (frame === iframe && tokenRefreshTimer) {
             clearTimeout(tokenRefreshTimer);
             tokenRefreshTimer = null;
+        }
+        if (loaded && ended.length > 0 && frame.contentWindow) {
+            frame.contentWindow.postMessage({ type: 'fetch.ended', ids: ended }, '*');
         }
     }
 
@@ -1098,8 +1384,168 @@
         frame.addEventListener('load', function() {
             var state = frameState(frame);
             state.loads++;
-            if (state.loads > 1) frameLeft(frame);
+            if (state.loads > 1) frameLeft(frame, true);
         });
+    }
+
+    // What a page asks on its own channel and nowhere else: the app's storage,
+    // the clipboard, downloads, passkeys, the microphone and the camera, and,
+    // answered by the menu app (use-permission-request, use-push-registration),
+    // a grant's consent and push. Asked through the frame's window they are
+    // refused, so a page the frame holds that is not the one the shell asked
+    // for, which cannot reach the channel, uses none of them as the frame's
+    // app.
+    var MENU_REQUESTS = { 'request-permission': true, 'push-subscribe': true, 'push-status': true, 'push-unsubscribe': true };
+    function frameRequest(data, channel) {
+        if (MENU_REQUESTS[data.type]) {
+            window.dispatchEvent(new CustomEvent('mochi-frame-request', {
+                detail: { data: data, reply: function(msg) { postToChannel(channel, msg); } }
+            }));
+            return;
+        }
+        switch (data.type) {
+            case 'storage.get':
+            case 'storage.set':
+            case 'storage.remove':
+                storageRequest(data, channel);
+                break;
+
+            case 'clipboard.write':
+                handleClipboardWrite(data, channel);
+                break;
+
+            case 'download':
+                handleDownload(data, channel);
+                break;
+
+            case 'download.content':
+                handleDownloadContent(data, channel);
+                break;
+
+            case 'webauthn.create':
+                handleWebauthnCeremony(data, true, channel);
+                break;
+
+            case 'webauthn.get':
+                handleWebauthnCeremony(data, false, channel);
+                break;
+
+            case 'mic.start':
+                handleMicStart(data);
+                break;
+
+            case 'mic.probe':
+                postToPage({
+                    type: 'mic.probe.result',
+                    requestId: data.requestId,
+                    supported: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder)
+                });
+                break;
+
+            case 'mic.stop':
+                handleMicStop(data);
+                break;
+
+            case 'mic.cancel':
+                handleMicCancel(data);
+                break;
+
+            case 'camera.start':
+                handleCameraStart(data);
+                break;
+
+            case 'camera.stop':
+                handleCameraStop(data);
+                break;
+
+            case 'camera.probe':
+                postToPage({
+                    type: 'camera.probe.result',
+                    requestId: data.requestId,
+                    supported: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && typeof createImageBitmap !== 'undefined')
+                });
+                break;
+        }
+    }
+
+    // The answer to one of those asked through the frame's window: a refusal
+    // carrying nothing but the asker's own id, so a page built before the
+    // channel fails at once rather than waiting out its own timeout, or for
+    // ever. Null where it waits for no answer.
+    function frameRefusal(data) {
+        var refused = { name: 'NotAllowedError' };
+        switch (data.type) {
+            case 'storage.get': return { type: 'storage.result', id: data.id, value: null };
+            case 'clipboard.write': return { type: 'clipboard.result', id: data.id, ok: false };
+            case 'download':
+            case 'download.content': return { type: 'download.result', id: data.id, ok: false };
+            case 'webauthn.create': return { type: 'webauthn.create.result', requestId: data.requestId, error: refused };
+            case 'webauthn.get': return { type: 'webauthn.get.result', requestId: data.requestId, error: refused };
+            case 'mic.probe': return { type: 'mic.probe.result', requestId: data.requestId, supported: false };
+            case 'mic.start':
+            case 'mic.stop': return { type: 'mic.result', requestId: data.requestId, ok: false, error: refused };
+            case 'mic.cancel': return { type: 'mic.cancelled', requestId: data.requestId || 0 };
+            case 'camera.probe': return { type: 'camera.probe.result', requestId: data.requestId, supported: false };
+            case 'camera.start': return { type: 'camera.result', requestId: data.requestId, ok: false, error: refused };
+            case 'request-permission': return { type: 'permission-result', id: data.id, result: 'denied' };
+            case 'push-subscribe': return { type: 'push-result', id: data.id, ok: false, reason: 'forbidden' };
+            case 'push-status': return { type: 'push-status-result', id: data.id, ok: false, reason: 'forbidden' };
+            case 'push-unsubscribe': return { type: 'push-unsubscribe-result', id: data.id, ok: false, reason: 'forbidden' };
+        }
+        return null;
+    }
+    var CHANNEL_REQUESTS = {
+        'storage.get': true, 'storage.set': true, 'storage.remove': true, 'clipboard.write': true,
+        'download': true, 'download.content': true, 'webauthn.create': true, 'webauthn.get': true,
+        'mic.start': true, 'mic.probe': true, 'mic.stop': true, 'mic.cancel': true,
+        'camera.start': true, 'camera.stop': true, 'camera.probe': true
+    };
+
+    // The messages that move the shell's own chrome - the top URL, the title,
+    // the menu, the leave prompt, the theme and language - taken through the
+    // window only from a frame whose page offered its channel: a page the
+    // shell did not ask for, which has none, cannot dress the shell as it
+    // likes around itself.
+    var CHROME_MESSAGES = {
+        'navigate': true, 'navigate-external': true, 'navigate-top': true, 'navigate-back': true,
+        'unsaved': true, 'leave-answer': true, 'title': true, 'sidebar-state': true,
+        'sidebar-width': true, 'sidebar-present': true, 'immersive': true, 'overlay': true, 'theme-set': true,
+        'color-theme-set': true, 'locale-set': true, 'language-set': true
+    };
+
+    // A frame's first page that offered no channel with the frame's secret is
+    // not the page the shell asked for: a redirect, or the frame navigating
+    // before its first page said ready, put another page there, and it may
+    // name any path, the frame's own app's included. It is handed nothing. A
+    // path other than the one its frame was made for, of its app or, during a
+    // navigation, another's, is loaded in a new frame, as an honest page's
+    // redirect needs, with the top URL's entry replaced rather than added:
+    // back to the address asked for would only redirect again. One naming the
+    // frame's own path, or the third frame in a row made this way, is left as
+    // it is, since loading it again would arrive at the same page.
+    function frameUnproven(frame, data) {
+        var reported = typeof data.path === 'string' ? sameOriginTarget(stripShell(data.path)) : null;
+        var made = sameOriginTarget(stripShell(frame.getAttribute('src') || ''));
+        var tries = frameTries.get(frame) || 0;
+        if (!reported || !reported.app || !made || reported.path === made.path || tries >= 2) {
+            try { console.warn('[shell] a page the shell did not load said ready'); } catch (e) {}
+            return;
+        }
+        frameLeft(frame);
+        var here = sameOriginTarget(framePath(window.location.pathname + window.location.search + window.location.hash));
+        if (here && here.path === made.path) {
+            historyReplace(reported.path);
+            lastNavigatedPath = reported.path;
+        }
+        if (reported.app !== made.app) {
+            // Another app's: entered as a navigation enters it, its storage,
+            // entity id and token refresh with it.
+            enterApp(reported.app, reported.path);
+        } else {
+            if (!navigating) showProgress();
+            swapIframe(reported.path);
+        }
+        frameTries.set(iframe, tries + 1);
     }
 
     // A second 'ready' from one frame is a page the shell did not load, and so
@@ -1136,8 +1582,11 @@
 
     // A frame being removed takes its requests with it, as its own would go,
     // and so does a page leaving its frame, whose channels close with it.
+    // Answers the ids of the requests ended that came through the frame's
+    // window.
     function fetchAbortFrame(frame) {
-        if (!frame) return;
+        var ended = [];
+        if (!frame) return ended;
         var state = frameState(frame);
         var ports = state.ports;
         state.ports = [];
@@ -1147,9 +1596,13 @@
             var requests = fetchRequests.get(requester);
             if (!requests) return;
             fetchRequests.delete(requester);
-            requests.forEach(function(controller) { controller.abort(); });
+            requests.forEach(function(controller, id) {
+                controller.abort();
+                if (requester === frame.contentWindow) ended.push(id);
+            });
         });
         ports.forEach(function(port) { port.close(); });
+        return ended;
     }
 
     // WebAuthn bridge: the iframe's opaque origin makes navigator.credentials
@@ -1180,10 +1633,10 @@
         });
     }
 
-    function handleWebauthnCeremony(data, create) {
+    function handleWebauthnCeremony(data, create, channel) {
         webauthnAllowed().then(function(granted) {
             if (!granted) {
-                postToIframe({
+                postToChannel(channel, {
                     type: create ? 'webauthn.create.result' : 'webauthn.get.result',
                     requestId: data.requestId,
                     // Bridge errors carry a DOMException-style name and nothing
@@ -1193,16 +1646,16 @@
                 });
                 return;
             }
-            runWebauthnCeremony(data, create);
+            runWebauthnCeremony(data, create, channel);
         });
     }
 
-    function runWebauthnCeremony(data, create) {
+    function runWebauthnCeremony(data, create, channel) {
         var requestId = data.requestId;
         var optionsJSON = data.optionsJSON;
         var resultType = create ? 'webauthn.create.result' : 'webauthn.get.result';
         if (typeof PublicKeyCredential === 'undefined') {
-            postToIframe({ type: resultType, requestId: requestId,
+            postToChannel(channel, { type: resultType, requestId: requestId,
                 error: { name: 'NotSupportedError' } });
             return;
         }
@@ -1212,7 +1665,7 @@
                 ? PublicKeyCredential.parseCreationOptionsFromJSON(optionsJSON)
                 : PublicKeyCredential.parseRequestOptionsFromJSON(optionsJSON);
         } catch (err) {
-            postToIframe({ type: resultType, requestId: requestId,
+            postToChannel(channel, { type: resultType, requestId: requestId,
                 error: { name: err && err.name || 'TypeError', message: err && err.message || String(err) } });
             return;
         }
@@ -1221,13 +1674,13 @@
             : navigator.credentials.get({ publicKey: publicKey });
         promise.then(function(cred) {
             if (!cred || typeof cred.toJSON !== 'function') {
-                postToIframe({ type: resultType, requestId: requestId,
+                postToChannel(channel, { type: resultType, requestId: requestId,
                     error: { name: 'NotSupportedError' } });
                 return;
             }
-            postToIframe({ type: resultType, requestId: requestId, credential: cred.toJSON() });
+            postToChannel(channel, { type: resultType, requestId: requestId, credential: cred.toJSON() });
         }).catch(function(err) {
-            postToIframe({ type: resultType, requestId: requestId,
+            postToChannel(channel, { type: resultType, requestId: requestId,
                 error: { name: err && err.name || 'Error', message: err && err.message || String(err) } });
         });
     }
@@ -1304,7 +1757,7 @@
         if (micSession === session) micSession = null;
         hideMicIndicator();
 
-        postToIframe(payload);
+        postToPage(payload);
 
         // Flush a single queued retry after the in-flight GUM settles.
         if (!micSession && micStartQueue) {
@@ -1339,7 +1792,7 @@
                 sum += v * v;
             }
             var level = Math.min(1, Math.sqrt(sum / data.length) * 3.2);
-            postToIframe({
+            postToPage({
                 type: 'mic.level',
                 requestId: session.requestId,
                 level: level
@@ -1361,7 +1814,7 @@
         if (micGate) micGate.cancelled = true;
         // Drop any queued retry — navigation/unload must not open a new GUM.
         if (micStartQueue && micStartQueue.requestId != null) {
-            postToIframe({
+            postToPage({
                 type: 'mic.result',
                 requestId: micStartQueue.requestId,
                 ok: false,
@@ -1528,7 +1981,7 @@
         }
 
         showMicIndicator();
-        postToIframe({ type: 'mic.started', requestId: session.requestId });
+        postToPage({ type: 'mic.started', requestId: session.requestId });
     }
 
     // --- Shell-owned recording indicator --- Lives in the top window where the
@@ -1570,8 +2023,9 @@
     var cameraIndicatorEl = null;
 
     function postCameraFrame(msg, transfer) {
-        if (iframe && iframe.contentWindow) {
-            iframe.contentWindow.postMessage(msg, '*', transfer);
+        var channel = iframe ? frameState(iframe).channel : null;
+        if (channel) {
+            channel.postMessage(msg, transfer);
         } else if (transfer) {
             // No destination: close the bitmap now — an unposted frame would
             // otherwise hold its texture until GC.
@@ -1627,7 +2081,7 @@
         session.stream = null;
         if (cameraSession === session) cameraSession = null;
         hideCameraIndicator();
-        if (payload) postToIframe(payload);
+        if (payload) postToPage(payload);
     }
 
     function abortCameraSession() {
@@ -1652,7 +2106,7 @@
     function handleCameraStart(data) {
         if (navigating) return;
         if (cameraPermissionPending) {
-            postToIframe({
+            postToPage({
                 type: 'camera.result',
                 requestId: data.requestId,
                 ok: false,
@@ -1669,11 +2123,11 @@
             cameraPermissionPending = false;
             if (cameraGate === gate) cameraGate = null;
             if (gate.cancelled) {
-                postToIframe({ type: 'camera.result', requestId: data.requestId, ok: false, cancelled: true });
+                postToPage({ type: 'camera.result', requestId: data.requestId, ok: false, cancelled: true });
                 return;
             }
             if (!granted) {
-                postToIframe({
+                postToPage({
                     type: 'camera.result',
                     requestId: data.requestId,
                     ok: false,
@@ -1685,7 +2139,7 @@
         }).catch(function() {
             cameraPermissionPending = false;
             if (cameraGate === gate) cameraGate = null;
-            postToIframe({
+            postToPage({
                 type: 'camera.result',
                 requestId: data.requestId,
                 ok: false,
@@ -1698,7 +2152,7 @@
         if (navigating) return;
         var requestId = data.requestId;
         if (cameraSession && !cameraSession.settled) {
-            postToIframe({
+            postToPage({
                 type: 'camera.result',
                 requestId: requestId,
                 ok: false,
@@ -1707,7 +2161,7 @@
             return;
         }
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof createImageBitmap === 'undefined') {
-            postToIframe({
+            postToPage({
                 type: 'camera.result',
                 requestId: requestId,
                 ok: false,
@@ -1748,7 +2202,7 @@
                     if (session.cancelled || session.settled) return;
                     session.opened = true;
                     showCameraIndicator();
-                    postToIframe({ type: 'camera.result', requestId: requestId, ok: true, devices: devices });
+                    postToPage({ type: 'camera.result', requestId: requestId, ok: true, devices: devices });
                     pumpCameraFrames(session);
                 };
                 if (navigator.mediaDevices.enumerateDevices) {
@@ -1893,7 +2347,7 @@
     function handleMicStart(data) {
         if (navigating) return;
         if (micPermissionPending) {
-            postToIframe({
+            postToPage({
                 type: 'mic.result',
                 requestId: data.requestId,
                 ok: false,
@@ -1912,7 +2366,7 @@
             if (gate.cancelled) {
                 // A stop/cancel/navigation landed while consent was open — honor
                 // it and never open the microphone after the fact.
-                postToIframe({
+                postToPage({
                     type: 'mic.result',
                     requestId: data.requestId,
                     ok: false,
@@ -1921,7 +2375,7 @@
                 return;
             }
             if (!granted) {
-                postToIframe({
+                postToPage({
                     type: 'mic.result',
                     requestId: data.requestId,
                     ok: false,
@@ -1933,7 +2387,7 @@
         }).catch(function() {
             micPermissionPending = false;
             if (micGate === gate) micGate = null;
-            postToIframe({
+            postToPage({
                 type: 'mic.result',
                 requestId: data.requestId,
                 ok: false,
@@ -1951,7 +2405,7 @@
             // settle before opening another permission request.
             if (micSession.cancelled && micSession.state === 'requesting') {
                 if (micStartQueue && micStartQueue.requestId != null) {
-                    postToIframe({
+                    postToPage({
                         type: 'mic.result',
                         requestId: micStartQueue.requestId,
                         ok: false,
@@ -1962,7 +2416,7 @@
                 micStartQueue = data;
                 return;
             }
-            postToIframe({
+            postToPage({
                 type: 'mic.result',
                 requestId: requestId,
                 ok: false,
@@ -1971,7 +2425,7 @@
             return;
         }
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-            postToIframe({
+            postToPage({
                 type: 'mic.result',
                 requestId: requestId,
                 ok: false,
@@ -2032,7 +2486,7 @@
             return;
         }
         if (!session || session.settled || session.requestId !== requestId) {
-            postToIframe({
+            postToPage({
                 type: 'mic.result',
                 requestId: requestId,
                 ok: false,
@@ -2085,18 +2539,18 @@
             micGate.cancelled = true;
         }
         if (!session || session.settled) {
-            postToIframe({ type: 'mic.cancelled', requestId: requestId || 0 });
+            postToPage({ type: 'mic.cancelled', requestId: requestId || 0 });
             return;
         }
         if (requestId != null && requestId !== session.requestId) {
-            postToIframe({ type: 'mic.cancelled', requestId: requestId || 0 });
+            postToPage({ type: 'mic.cancelled', requestId: requestId || 0 });
             return;
         }
 
         session.cancelled = true;
 
         if (session.state === 'requesting') {
-            postToIframe({ type: 'mic.cancelled', requestId: session.requestId });
+            postToPage({ type: 'mic.cancelled', requestId: session.requestId });
             // Keep session until getUserMedia resolves so tracks can be stopped.
             return;
         }
@@ -2113,7 +2567,7 @@
                     cancelled: true
                 });
             }
-            postToIframe({ type: 'mic.cancelled', requestId: session.requestId });
+            postToPage({ type: 'mic.cancelled', requestId: session.requestId });
             return;
         }
 
@@ -2123,7 +2577,7 @@
             ok: false,
             cancelled: true
         });
-        postToIframe({ type: 'mic.cancelled', requestId: session.requestId });
+        postToPage({ type: 'mic.cancelled', requestId: session.requestId });
     }
 
     window.addEventListener('pagehide', abortMicSession);
@@ -2357,8 +2811,8 @@
         // Crossing apps is the point here, but the destination must name one:
         // an empty name keys storage on a shared 'app::' prefix that every app
         // would then read, and asks for a token for no app at all.
-        if (!data.url) return;
-        var target = sameOriginTarget(data.url);
+        if (!data.url || typeof data.url !== 'string') return;
+        var target = sameOriginTarget(stripShell(data.url));
         if (!target || !target.app) return;
         var newApp = target.app;
 
@@ -2431,7 +2885,7 @@
         // edits the shell steps back to the page, asks it, and repeats the
         // step if the user leaves. The step is the change in depth, which every
         // entry the shell pushes records.
-        if (unsaved && !leavePending) {
+        if (unsaved && !leaveInsisted()) {
             var state = history.state;
             var after = (state && typeof state.depth === 'number' && state.depth > 0) ? state.depth : 0;
             var step = after - shellHistoryDepth;
@@ -2442,10 +2896,10 @@
                 return;
             }
         }
-        if (leavePending) {
-            // Moved again while asked: the user insists.
-            leavePending = null;
-            unsaved = false;
+        if (leaveInsisted()) {
+            // Moved again while asked, or soon after the page said stay: the
+            // user insists.
+            leaveForced();
         }
         lastNavigatedPath = path;
         historyDepthRestore();
@@ -2484,7 +2938,41 @@
         var data = event.data;
         if (!data || typeof data !== 'object' || !data.type) return;
 
+        if (CHANNEL_REQUESTS[data.type] || MENU_REQUESTS[data.type]) {
+            var refusal = frameRefusal(data);
+            if (refusal) postToIframe(refusal);
+            return;
+        }
+        if (CHROME_MESSAGES[data.type] && !frameState(iframe).channel) return;
+
         switch (data.type) {
+            case 'frame':
+                // The page's own channel (iframe-shim.js), offered with the
+                // secret from its address: only the page the shell asked for
+                // has it. One that offers none, or another secret, has none.
+                // Once the frame's page is answered its channel is the one: a
+                // page the frame holds after it is a page the shell did not
+                // load, which says ready and is loaded again in a frame of
+                // its own (frameStray).
+                var offered = frameState(iframe);
+                var given = event.ports && event.ports[0];
+                var secret = frameSecrets.get(iframe);
+                if (offered.answered || !given || !secret || data.secret !== secret) {
+                    if (given) given.close();
+                    break;
+                }
+                if (offered.channel) offered.channel.close();
+                offered.channel = given;
+                var holder = iframe;
+                given.onmessage = function(message) {
+                    // Only while it is the channel of the frame on screen.
+                    if (holder !== iframe || frameState(holder).channel !== given) return;
+                    var asked = message.data;
+                    if (!asked || typeof asked !== 'object' || typeof asked.type !== 'string') return;
+                    frameRequest(asked, given);
+                };
+                break;
+
             case 'leaving':
                 // The page is going (pagehide): end its requests before the
                 // next page in this window can hear their answers.
@@ -2517,8 +3005,13 @@
                 var appName = frameApp(asker);
                 var reported = typeof data.path === 'string' ? sameOriginTarget(stripShell(data.path)) : undefined;
                 var elsewhere = reported === null || (reported !== undefined && reported.app !== appName);
-                if (state.answered || elsewhere) {
+                if (state.answered || (elsewhere && !navigating)) {
                     frameStray(data);
+                    break;
+                }
+                var channel = state.channel;
+                if (elsewhere || !channel) {
+                    frameUnproven(asker, data);
                     break;
                 }
                 state.answered = true;
@@ -2529,13 +3022,16 @@
                 // navigation, and fetchToken also sets currentAppEntity, which
                 // a granted permission is recorded against.
                 var requester = event.source;
-                Promise.all([state.token || fetchToken(appName), shellConfigReady]).then(function(results) {
+                Promise.all([state.token || fetchToken(appName, frameAddress(asker)), shellConfigReady]).then(function(results) {
                     if (!iframe || iframe.contentWindow !== requester) return; // navigated away: this token is not theirs
                     if (frameState(asker).page !== page) return; // the page that asked has gone; the window now holds another
                     var tokenData = results[0];
                     var sc = shellConfig || {};
                     if (!currentLocale && sc.locale) currentLocale = sc.locale;
-                    if (!currentLanguage && sc.language) currentLanguage = sc.language;
+                    if (!currentLanguage && sc.language) {
+                        currentLanguage = sc.language;
+                        currentDirection = direction_valid(sc.direction) ? sc.direction : null;
+                    }
                     var theme = document.documentElement.classList.contains('dark') ? 'dark' : 'light';
                     var initMsg = {
                         type: 'init',
@@ -2558,9 +3054,16 @@
                         port: true,
                         sidebarOpen: sidebarOpen,
                         sidebarWidth: sidebarWidth,
-                        domain: sc.domain || null,
+                        // The domain route serving this frame's own address,
+                        // as its mint answers it; a core that does not
+                        // answers no key, and the shell page's own stands.
+                        domain: (tokenData && Object.prototype.hasOwnProperty.call(tokenData, 'domain'))
+                            ? (tokenData.domain || null) : (sc.domain || null),
                         locale: currentLocale || null,
                         language: currentLanguage || null,
+                        // The direction core says the language is written
+                        // in; null from an older core, when the page judges.
+                        direction: currentLanguage ? currentDirection : null,
                         // Who is signed in, so the page need not ask
                         // /_/identity: the id and name its own token already
                         // reads there, and nothing more. From the frame's own
@@ -2572,7 +3075,7 @@
                         // banner may ask (a.user.restore(), under its grant).
                     };
                     if (currentColorTheme) initMsg.colorTheme = currentColorTheme;
-                    postInit(initMsg);
+                    postInit(initMsg, channel);
                     scheduleTokenRefresh(appName);
                     completeTransition();
                 }).catch(function() {
@@ -2597,10 +3100,11 @@
                         sidebarWidth: sidebarWidth,
                         domain: null,
                         locale: currentLocale || null,
-                        language: currentLanguage || null
+                        language: currentLanguage || null,
+                        direction: currentLanguage ? currentDirection : null
                     };
                     if (currentColorTheme) initMsg.colorTheme = currentColorTheme;
-                    postInit(initMsg);
+                    postInit(initMsg, channel);
                     completeTransition();
                 });
                 break;
@@ -2622,8 +3126,11 @@
                 var go = leavePending;
                 leavePending = null;
                 if (data.proceed === true) {
-                    unsaved = false;
+                    leaveForced();
                     go();
+                } else {
+                    // Remembered, so the user's next attempt goes through.
+                    leaveRefused = Date.now();
                 }
                 break;
 
@@ -2661,30 +3168,6 @@
                     baseTitle = data.title.slice(0, TITLE_MAXIMUM);
                     updateTitle();
                 }
-                break;
-
-            case 'storage.get':
-                handleStorageGet(data);
-                break;
-
-            case 'storage.set':
-                handleStorageSet(data);
-                break;
-
-            case 'storage.remove':
-                handleStorageRemove(data);
-                break;
-
-            case 'clipboard.write':
-                handleClipboardWrite(data);
-                break;
-
-            case 'download':
-                handleDownload(data);
-                break;
-
-            case 'download.content':
-                handleDownloadContent(data);
                 break;
 
             case 'fetch':
@@ -2740,74 +3223,19 @@
                 refreshLocale();
                 break;
 
-            case 'webauthn.create':
-                handleWebauthnCeremony(data, true);
-                break;
-
-            case 'webauthn.get':
-                handleWebauthnCeremony(data, false);
-                break;
-
-            case 'mic.start':
-                handleMicStart(data);
-                break;
-
-            case 'mic.probe':
-                postToIframe({
-                    type: 'mic.probe.result',
-                    requestId: data.requestId,
-                    supported: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder)
-                });
-                break;
-
-            case 'mic.stop':
-                handleMicStop(data);
-                break;
-
-            case 'mic.cancel':
-                handleMicCancel(data);
-                break;
-
-            case 'camera.start':
-                handleCameraStart(data);
-                break;
-
-            case 'camera.stop':
-                handleCameraStop(data);
-                break;
-
-            case 'camera.probe':
-                postToIframe({
-                    type: 'camera.probe.result',
-                    requestId: data.requestId,
-                    supported: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && typeof createImageBitmap !== 'undefined')
-                });
-                break;
-
             case 'language-set':
-                // App changed the i18n language — store and forward so every
-                // open iframe re-activates its Lingui catalog without a reload.
-                // The value is app-supplied and reaches shared state, so it is
-                // checked first; a tag that cannot be parsed has no correct
-                // reading, and currentLanguage already holds a good one from
-                // /_/shell.
+                // App changed the i18n language: re-source it from /_/shell,
+                // as locale-set does, and forward the server's copy so every
+                // open iframe re-activates its Lingui catalog without a
+                // reload. The app's value never enters shared state; a tag
+                // that cannot be parsed is no report of a change and asks
+                // nothing.
                 //
                 // No cookie is written here. mochi_language is the server's,
                 // set from /_/shell: routing it through the shell made an
                 // origin-wide cookie write reachable by any app in the frame.
                 if (!language_valid(data.language)) break;
-                currentLanguage = data.language;
-                postToIframe({ type: 'language-change', language: currentLanguage });
-                try { localStorage.setItem('mochi:language', currentLanguage); } catch (e) {}
-                // Flip the shell page's own direction so #menu's logical
-                // positioning lands on the correct visual side without reload.
-                (function() {
-                    var rtl = { ar:1, he:1, iw:1, fa:1, ur:1, ps:1, sd:1, ku:1, ckb:1, yi:1, dv:1 };
-                    var lang = (currentLanguage || 'en').toLowerCase();
-                    var isRtl = lang === 'en-x-pseudo-rtl' || !!rtl[lang.split('-')[0]];
-                    document.documentElement.lang = lang;
-                    document.documentElement.dir = isRtl ? 'rtl' : 'ltr';
-                })();
+                refreshLanguage();
                 break;
         }
     });

@@ -5,6 +5,8 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, it, expect, vi, afterEach } from 'vitest'
+// Frames offer their page's channel as they first post, as their pages do.
+import { frameShim } from './test/frame-shim'
 
 // public/shell.js runs in the top-level shell window, outside the React tree
 // and outside the bundler, so it is loaded as source and evaluated against a
@@ -67,6 +69,7 @@ function boot() {
 }
 
 afterEach(() => {
+  frameShim.enabled = true
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
   localStorage.clear()
@@ -108,6 +111,16 @@ describe('shell sidebar width', () => {
     }
     await shell.settle()
     expect(localStorage.getItem('sidebar_width')).toBe('320')
+  })
+
+  // The width moves the shell's own state, which every app is handed, so it
+  // is taken only from a page the shell asked for, as the open state is.
+  it('takes no width from a frame without its page’s channel', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    shell.send({ type: 'sidebar-width', width: 320 })
+    await shell.settle()
+    expect(localStorage.getItem('sidebar_width')).toBeNull()
   })
 
   it('ignores a stored value that is not a width', async () => {
