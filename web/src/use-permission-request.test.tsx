@@ -1346,7 +1346,9 @@ describe('usePermissionRequest dismisses on a cross-app navigation', () => {
     expect(grantCall()).toBeUndefined()
   })
 
-  it('does not spend the denial cooldown, because the user never refused', async () => {
+  // The app's own navigation closes its dialog: unrecorded, it opened a fresh
+  // one as often as it liked, choosing each time when Allow armed.
+  it('spends the denial cooldown, whoever closed the dialog', async () => {
     render(<TestComponent />)
 
     sendPermissionRequest({
@@ -1361,10 +1363,24 @@ describe('usePermissionRequest dismisses on a cross-app navigation', () => {
     navigated(null)
     expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
 
-    // Back on the same app, the same question may be put again.
+    // Past the inter-dialog gap, so the cooldown is the only thing refusing it.
     advance(1000)
-    sendPermissionRequest({
+    const { postMessage } = sendPermissionRequest({
       id: 2,
+      app: 'feeds',
+      permission: 'accounts/read',
+      restricted: false,
+    })
+    expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
+    expect(postMessage).toHaveBeenCalledWith(
+      { type: 'permission-result', id: 2, result: 'denied' },
+      '*'
+    )
+
+    // Its first step only: once it has passed, the app may ask again.
+    advance(61_000)
+    sendPermissionRequest({
+      id: 3,
       app: 'feeds',
       permission: 'accounts/read',
       restricted: false,

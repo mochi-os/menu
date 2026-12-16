@@ -285,15 +285,18 @@ export function usePermissionRequest() {
   // rather than grant it is asked again over unrelated content. Denied is the
   // honest answer: they did not say yes.
   //
-  // No cooldown recorded. The user never refused; the app lost its turn.
+  // Recorded as a refusal, the cooldown's first step: the app's own
+  // navigation can close its dialog, and left unrecorded it could open a
+  // fresh one as often as it chose, each with Allow arming when it chose. A
+  // user who really did move away loses only the app's next ask for a while.
   useEffect(() => {
     function handleAppChange() {
-      if (active.current) respond('denied')
+      if (active.current) refuse()
     }
     window.addEventListener('mochi-shell-app-changed', handleAppChange)
     return () =>
       window.removeEventListener('mochi-shell-app-changed', handleAppChange)
-  }, [respond])
+  }, [refuse])
 
   // The dialog died in render, so the user was never asked. Answer denied and
   // free the slot: the request cannot be granted, and leaving it occupying the

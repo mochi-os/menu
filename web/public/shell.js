@@ -1073,14 +1073,20 @@
         // session cookie, so an app's action answering with a redirect would
         // send the user's credentialed request to another app's action or a
         // core endpoint, silently, as often as the app asked. A link cannot
-        // refuse a redirect, so the address is asked first, refusing one as
-        // the fetch bridge does (redirect: 'manual' answers it as an opaque
-        // redirect, unfollowed). A download that legitimately redirects
-        // within its app is asked for again by the page at the final
-        // address. A probe that fails says nothing of the answer, and the
-        // link is not followed either.
+        // refuse a redirect, so the address carries a marker only this page
+        // adds (_download=1), and core answers a marked request with a
+        // refusal in place of any redirect, taking the marker out before the
+        // app sees the query. A download that legitimately redirects within
+        // its app is asked for again by the page at the final address.
+        url.search = (url.search.length > 1 ? url.search + '&' : '?') + '_download=1';
+        // A link tells this page nothing of its answer, so the address is
+        // asked first, marked as the link is, for the page to hear a refusal
+        // (a session that ended, a file that is gone, a redirect core
+        // refused) as the fetch it replaced did. A redirect is not followed
+        // here either, for a core that predates the marker. A probe that
+        // fails says nothing of the answer, and the link is not followed.
         fetch(url.href, { method: 'HEAD', redirect: 'manual', credentials: 'same-origin' }).then(function(response) {
-            if (!response || response.type === 'opaqueredirect') {
+            if (!response || response.type === 'opaqueredirect' || !response.ok) {
                 postToChannel(channel, { type: 'download.result', id: id, ok: false });
                 return;
             }
@@ -1309,7 +1315,7 @@
     function frameState(frame) {
         var state = frameStates.get(frame);
         if (!state) {
-            state = { answered: false, page: 0, loads: 0, ports: [], channel: null };
+            state = { answered: false, page: 0, loads: 0, ports: [], channel: null, chrome: false };
             frameStates.set(frame, state);
         }
         return state;
@@ -1392,6 +1398,13 @@
     // app.
     var MENU_REQUESTS = { 'request-permission': true, 'push-subscribe': true, 'push-status': true, 'push-unsubscribe': true };
     function frameRequest(data, channel) {
+        if (CHROME_MESSAGES[data.type]) {
+            // The page speaks chrome on its channel from now on, and nothing
+            // through the frame's window moves the chrome in its name.
+            frameState(iframe).chrome = true;
+            frameChrome(data, function(msg) { postToChannel(channel, msg); });
+            return;
+        }
         if (MENU_REQUESTS[data.type]) {
             window.dispatchEvent(new CustomEvent('mochi-frame-request', {
                 detail: { data: data, reply: function(msg) { postToChannel(channel, msg); } }
@@ -1463,6 +1476,129 @@
         }
     }
 
+    // A message that moves the shell's chrome (CHROME_MESSAGES), from the page
+    // on screen: on its channel (frameRequest), or through the frame's window
+    // from a page built before chrome moved onto the channel. reply answers
+    // the way it came.
+    function frameChrome(data, reply) {
+        switch (data.type) {
+            case 'navigate':
+                handleNavigate(data);
+                break;
+
+            case 'navigate-external':
+                guardLeave(function() { handleNavigateExternal(data); });
+                break;
+
+            case 'unsaved':
+                unsaved = data.value === true;
+                break;
+
+            case 'leave-answer':
+                if (!leavePending) break;
+                var go = leavePending;
+                leavePending = null;
+                if (data.proceed === true) {
+                    leaveForced();
+                    go();
+                } else {
+                    // Remembered, so the user's next attempt goes through.
+                    leaveRefused = Date.now();
+                }
+                break;
+
+            case 'navigate-top':
+                // Only navigate the top window to a same-origin URL; an app
+                // must not choose an off-origin destination. External hops
+                // (Stripe) go through the app's own action, which issues a
+                // server-vetted redirect.
+                if (data.url && isSameOriginUrl(data.url)) {
+                    window.location.href = data.url;
+                }
+                break;
+
+            case 'navigate-back':
+                // The iframe's own history is frozen (opaque origin), so the
+                // top window owns the real history. Pop here; popstate above
+                // re-renders the iframe at the previous path. Never below the
+                // entry the shell started at, or the app walks the user off
+                // the site: there, say so, and the page goes where it would
+                // instead - a page closing on nothing to go back to otherwise
+                // leaves the user on an empty screen.
+                if (navigating) break;
+                if (shellHistoryDepth <= 0) {
+                    reply({ type: 'navigate-back-refused' });
+                    break;
+                }
+                guardLeave(function() {
+                    shellHistoryDepth--;
+                    window.history.back();
+                });
+                break;
+
+            case 'title':
+                if (typeof data.title === 'string' && data.title) {
+                    baseTitle = data.title.slice(0, TITLE_MAXIMUM);
+                    updateTitle();
+                    // Kept when the mint later finds another app here.
+                    frameState(iframe).titled = true;
+                }
+                break;
+
+            case 'sidebar-state':
+                setSidebarState(!!data.open);
+                break;
+
+            case 'sidebar-present':
+                setSidebarPresent(!!data.present);
+                break;
+
+            case 'immersive':
+                setImmersive(!!data.on);
+                break;
+
+            case 'overlay':
+                setOverlay(!!data.open);
+                break;
+
+            case 'theme-set':
+                // Appearance changed in the app; setAppearance keeps the
+                // preference so 'auto' goes on following the system.
+                setAppearance(data.theme);
+                break;
+
+            case 'color-theme-set':
+                // Forward the app's values to iframes, but refresh the trusted
+                // root from the server, never from the app.
+                currentColorTheme = data.colorTheme || null;
+                refreshTheme();
+                postColorTheme();
+                break;
+
+            case 'locale-set':
+                // The app's values never enter shared state: the settings app
+                // saved them server-side, so re-source from /_/shell (as
+                // color-theme-set does for the theme) and broadcast that copy.
+                refreshLocale();
+                break;
+
+            case 'language-set':
+                // App changed the i18n language: re-source it from /_/shell,
+                // as locale-set does, and forward the server's copy so every
+                // open iframe re-activates its Lingui catalog without a
+                // reload. The app's value never enters shared state; a tag
+                // that cannot be parsed is no report of a change and asks
+                // nothing.
+                //
+                // No cookie is written here. mochi_language is the server's,
+                // set from /_/shell: routing it through the shell made an
+                // origin-wide cookie write reachable by any app in the frame.
+                if (!language_valid(data.language)) break;
+                refreshLanguage();
+                break;
+        }
+    }
+
     // The answer to one of those asked through the frame's window: a refusal
     // carrying nothing but the asker's own id, so a page built before the
     // channel fails at once rather than waiting out its own timeout, or for
@@ -1497,10 +1633,11 @@
     };
 
     // The messages that move the shell's own chrome - the top URL, the title,
-    // the menu, the leave prompt, the theme and language - taken through the
-    // window only from a frame whose page offered its channel: a page the
-    // shell did not ask for, which has none, cannot dress the shell as it
-    // likes around itself.
+    // the menu, the leave prompt, the theme and language - taken on the
+    // page's own channel (frameRequest), and through the window only from a
+    // frame whose page offered its channel and has sent no chrome on it (a
+    // page built before chrome moved onto the channel): a page the shell did
+    // not ask for cannot dress the shell as it likes around itself.
     var CHROME_MESSAGES = {
         'navigate': true, 'navigate-external': true, 'navigate-top': true, 'navigate-back': true,
         'unsaved': true, 'leave-answer': true, 'title': true, 'sidebar-state': true,
@@ -1557,10 +1694,17 @@
         if (navigating) return;
         var here = window.location.pathname + window.location.search + window.location.hash;
         var claimed = typeof data.path === 'string' ? sameOriginTarget(stripShell(data.path)) : null;
-        if (claimed && claimed.app && claimed.path !== here) {
+        // Judged as the address bar holds each: a page page-load recovery
+        // loaded again in place names the top URL's own page with its
+        // _reload, which the top URL never shows, and is no new page to add.
+        if (claimed && claimed.app && historyPath(claimed.path) !== historyPath(here)) {
             handleNavigateExternal({ url: claimed.path });
             return;
         }
+        // The page the top URL shows, loaded at the path the page named where
+        // it named one, so a page reloaded for its recovery keeps its _reload
+        // and knows it has had it.
+        var path = claimed && claimed.app ? claimed.path : here;
         // The top URL names the app the shell holds, unless something moved
         // it there without a navigation: then that app is entered as a
         // navigation enters it - its storage, entity id and token refresh with
@@ -1568,11 +1712,11 @@
         var hereApp = getAppNameFromPath(framePath(here));
         if (hereApp !== currentAppPath) {
             lastNavigatedPath = here;
-            enterApp(hereApp, here);
+            enterApp(hereApp, path);
             return;
         }
         showProgress();
-        swapPage(here);
+        swapPage(path);
     }
 
     // A frame being removed takes its requests with it, as its own would go,
@@ -2954,7 +3098,16 @@
             if (refusal) postToIframe(refusal);
             return;
         }
-        if (CHROME_MESSAGES[data.type] && !frameState(iframe).channel) return;
+        if (CHROME_MESSAGES[data.type]) {
+            // Through the window from a frame whose page offered its channel,
+            // for a page built before chrome moved onto the channel: such a
+            // page sends it nowhere else. A page that has sent chrome on its
+            // channel sends none through the window, so what comes that way
+            // is another page's the frame holds now, and moves nothing.
+            var chromeState = frameState(iframe);
+            if (chromeState.channel && !chromeState.chrome) frameChrome(data, postToIframe);
+            return;
+        }
 
         switch (data.type) {
             case 'frame':
@@ -3016,7 +3169,12 @@
                 var appName = frameApp(asker);
                 var reported = typeof data.path === 'string' ? sameOriginTarget(stripShell(data.path)) : undefined;
                 var elsewhere = reported === null || (reported !== undefined && reported.app !== appName);
-                if (state.answered || (elsewhere && !navigating)) {
+                // A second 'ready' is a page that moved; a first naming
+                // another app's path came by a redirect, navigation or not,
+                // and frameUnproven loads it in place of the address that
+                // redirected, rather than over it. Only a first naming no
+                // path here goes back to where the shell had it.
+                if (state.answered || (reported === null && !navigating)) {
                     frameStray(data);
                     break;
                 }
@@ -3063,6 +3221,9 @@
                         // and may send them on a channel of the page's own
                         // (fetch.port), whose answers no later page hears.
                         port: true,
+                        // Takes what moves its chrome on the page's own
+                        // channel (frameChrome).
+                        chrome: true,
                         sidebarOpen: sidebarOpen,
                         // The domain route serving this frame's own address,
                         // as its mint answers it; a core that does not
@@ -3106,6 +3267,7 @@
                         // and may send them on a channel of the page's own
                         // (fetch.port), whose answers no later page hears.
                         port: true,
+                        chrome: true,
                         sidebarOpen: sidebarOpen,
                         domain: null,
                         locale: currentLocale || null,
@@ -3118,69 +3280,6 @@
                 });
                 break;
 
-            case 'navigate':
-                handleNavigate(data);
-                break;
-
-            case 'navigate-external':
-                guardLeave(function() { handleNavigateExternal(data); });
-                break;
-
-            case 'unsaved':
-                unsaved = data.value === true;
-                break;
-
-            case 'leave-answer':
-                if (!leavePending) break;
-                var go = leavePending;
-                leavePending = null;
-                if (data.proceed === true) {
-                    leaveForced();
-                    go();
-                } else {
-                    // Remembered, so the user's next attempt goes through.
-                    leaveRefused = Date.now();
-                }
-                break;
-
-            case 'navigate-top':
-                // Only navigate the top window to a same-origin URL; an app
-                // must not choose an off-origin destination. External hops
-                // (Stripe) go through the app's own action, which issues a
-                // server-vetted redirect.
-                if (data.url && isSameOriginUrl(data.url)) {
-                    window.location.href = data.url;
-                }
-                break;
-
-            case 'navigate-back':
-                // The iframe's own history is frozen (opaque origin), so the
-                // top window owns the real history. Pop here; popstate above
-                // re-renders the iframe at the previous path. Never below the
-                // entry the shell started at, or the app walks the user off
-                // the site: there, say so, and the page goes where it would
-                // instead - a page closing on nothing to go back to otherwise
-                // leaves the user on an empty screen.
-                if (navigating) break;
-                if (shellHistoryDepth <= 0) {
-                    postToIframe({ type: 'navigate-back-refused' });
-                    break;
-                }
-                guardLeave(function() {
-                    shellHistoryDepth--;
-                    window.history.back();
-                });
-                break;
-
-            case 'title':
-                if (typeof data.title === 'string' && data.title) {
-                    baseTitle = data.title.slice(0, TITLE_MAXIMUM);
-                    updateTitle();
-                    // Kept when the mint later finds another app here.
-                    frameState(iframe).titled = true;
-                }
-                break;
-
             case 'fetch':
                 handleFetch(data, iframe);
                 break;
@@ -3191,58 +3290,6 @@
 
             case 'fetch.port':
                 fetchPort(event.ports && event.ports[0], iframe);
-                break;
-
-            case 'sidebar-state':
-                setSidebarState(!!data.open);
-                break;
-
-            case 'sidebar-present':
-                setSidebarPresent(!!data.present);
-                break;
-
-            case 'immersive':
-                setImmersive(!!data.on);
-                break;
-
-            case 'overlay':
-                setOverlay(!!data.open);
-                break;
-
-            case 'theme-set':
-                // Appearance changed in the app; setAppearance keeps the
-                // preference so 'auto' goes on following the system.
-                setAppearance(data.theme);
-                break;
-
-            case 'color-theme-set':
-                // Forward the app's values to iframes, but refresh the trusted
-                // root from the server, never from the app.
-                currentColorTheme = data.colorTheme || null;
-                refreshTheme();
-                postColorTheme();
-                break;
-
-            case 'locale-set':
-                // The app's values never enter shared state: the settings app
-                // saved them server-side, so re-source from /_/shell (as
-                // color-theme-set does for the theme) and broadcast that copy.
-                refreshLocale();
-                break;
-
-            case 'language-set':
-                // App changed the i18n language: re-source it from /_/shell,
-                // as locale-set does, and forward the server's copy so every
-                // open iframe re-activates its Lingui catalog without a
-                // reload. The app's value never enters shared state; a tag
-                // that cannot be parsed is no report of a change and asks
-                // nothing.
-                //
-                // No cookie is written here. mochi_language is the server's,
-                // set from /_/shell: routing it through the shell made an
-                // origin-wide cookie write reachable by any app in the frame.
-                if (!language_valid(data.language)) break;
-                refreshLanguage();
                 break;
         }
     });

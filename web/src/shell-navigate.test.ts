@@ -1537,17 +1537,21 @@ describe('shell download: the app comes from the frame, not the top URL', () => 
 
     // THE POINT: the browser is handed the file's own address, which a
     // browser embedded in an app passes on to that app; a blob's it cannot.
+    // It carries the marker core answers a redirect to with a refusal.
     expect(links).toEqual([
-      { href: window.location.origin + '/feeds/report.csv', download: 'report.csv' },
+      {
+        href: window.location.origin + '/feeds/report.csv?_download=1',
+        download: 'report.csv',
+      },
     ])
     // The bytes are not fetched here: the one request for the address is the
-    // probe, a HEAD that follows no redirect.
+    // probe, a HEAD that follows no redirect, marked as the link is.
     const asked = vi
       .mocked(fetch)
       .mock.calls.filter(([u]) => String(u).includes('/feeds/report.csv'))
     expect(asked).toEqual([
       [
-        window.location.origin + '/feeds/report.csv',
+        window.location.origin + '/feeds/report.csv?_download=1',
         { method: 'HEAD', redirect: 'manual', credentials: 'same-origin' },
       ],
     ])
@@ -1587,6 +1591,51 @@ describe('shell download: the app comes from the frame, not the top URL', () => 
       id: 4,
       ok: false,
     })
+  })
+
+  // The page hears a download the server refused, as it did when the shell
+  // fetched the file itself, rather than being told it started.
+  it.each([401, 403, 404, 500])(
+    'follows no link for an address answered %i',
+    async (status) => {
+      const shell = boot()
+      await shell.start()
+      probe('/feeds/export', { type: 'basic', ok: false, status })
+
+      shell.send({ type: 'download', id: 6, url: '/feeds/export', name: 'x.zip' })
+      await shell.settle()
+
+      expect(followed('/feeds/export')).toBe(false)
+      expect(shell.posted).toContainEqual({
+        type: 'download.result',
+        id: 6,
+        ok: false,
+      })
+    }
+  )
+
+  // The app's own query goes as it wrote it; core marks a request by any
+  // _download=1 it carries, so one the app wrote itself does not unmark it.
+  it("keeps the app's query and adds the marker after it", async () => {
+    const shell = boot()
+    await shell.start()
+
+    shell.send({
+      type: 'download',
+      id: 7,
+      url: '/feeds/export?format=csv&_download=0#top',
+      name: 'x.csv',
+    })
+    await shell.settle()
+
+    expect(links).toEqual([
+      {
+        href:
+          window.location.origin +
+          '/feeds/export?format=csv&_download=0&_download=1#top',
+        download: 'x.csv',
+      },
+    ])
   })
 
   it('follows no link when the probe fails', async () => {
@@ -2303,6 +2352,21 @@ describe('shell: a frame that navigates itself gets nothing', () => {
     expect(current().dataset.app).toBe('settings')
   })
 
+  // With no navigation in flight, as on the page the shell first loaded: the
+  // address that redirected stayed under the page it led to, and Back went
+  // to it, only to be redirected again.
+  it('puts a first page a redirect moved in place of the address that redirected', async () => {
+    const shell = boot()
+    const depth = history.length
+
+    shell.send({ type: 'ready', path: '/settings/' })
+    await shell.settle()
+
+    expect(shell.path()).toBe('/settings/')
+    expect(history.length).toBe(depth)
+    expect(current().dataset.app).toBe('settings')
+  })
+
   it('still answers a first ready naming its own app', async () => {
     const shell = boot()
     shell.send({ type: 'ready', path: '/feeds/?_shell=1' })
@@ -2582,7 +2646,9 @@ describe('shell token: only to the page the shell asked for', () => {
     sendFrom(current(), { type: 'ready', path: '/feeds/b' })
     await shell.settle()
 
-    // A fresh navigation, whose page is redirected once.
+    // A fresh navigation, whose page is redirected once. The frame's page
+    // offers its channel, without which the navigation is refused.
+    offerChannel(current())
     sendFrom(current(), { type: 'navigate-external', url: '/settings' })
     await shell.settle()
     const settings = current()
@@ -2828,6 +2894,49 @@ describe('shell token: only to the page the shell asked for', () => {
     expect(shell.path()).toBe('/feeds/elsewhere')
   })
 
+  // A page the frame navigated to holds the frame's window until the frame's
+  // load event says it has gone, which in Chrome is the page's own to delay.
+  it('takes chrome on the page’s channel, and none through the window once it has', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    const heard: unknown[] = []
+    offerChannel(shell.iframe, { heard: (message) => heard.push(message) })
+    shell.send({ type: 'ready' })
+    await shell.settle()
+    // The shell says it takes chrome there.
+    expect(ofType(heard, 'init')).toEqual([
+      expect.objectContaining({ chrome: true }),
+    ])
+
+    askOnChannel(shell.iframe, { type: 'title', title: 'Feeds' })
+    askOnChannel(shell.iframe, { type: 'navigate', path: '/feeds/a' })
+    await shell.settle()
+    expect(document.title).toContain('Feeds')
+    expect(shell.path()).toBe('/feeds/a')
+
+    // THE POINT: the frame's window now reaches another page.
+    shell.send({ type: 'title', title: 'Sign in again' })
+    shell.send({ type: 'navigate', path: '/feeds/elsewhere' })
+    shell.send({ type: 'navigate-top', url: '/settings/' })
+    await shell.settle()
+    expect(document.title).not.toContain('Sign in again')
+    expect(shell.path()).toBe('/feeds/a')
+  })
+
+  it('answers a back it cannot take on the channel it was asked on', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    const heard: unknown[] = []
+    offerChannel(shell.iframe, { heard: (message) => heard.push(message) })
+    shell.send({ type: 'ready' })
+    await shell.settle()
+
+    askOnChannel(shell.iframe, { type: 'navigate-back' })
+    await shell.settle()
+    expect(ofType(heard, 'navigate-back-refused')).toHaveLength(1)
+    expect(ofType(shell.posted, 'navigate-back-refused')).toEqual([])
+  })
+
   it('keeps page-load recovery’s _reload out of the top URL, and in the frame’s address', async () => {
     const shell = boot()
     shell.send({ type: 'ready' })
@@ -2836,6 +2945,22 @@ describe('shell token: only to the page the shell asked for', () => {
     shell.send({ type: 'ready', path: '/feeds/x?_reload=1' })
     await shell.settle()
     expect(shell.path()).toBe('/feeds/x')
+    expect(new URL(current().src).searchParams.get('_reload')).toBe('1')
+  })
+
+  // The ordinary case after an app's deploy: the page the top URL shows
+  // reloads itself in place. A second entry for the same address made Back
+  // reload the page rather than leave it.
+  it('adds no history entry for a page reloaded in place', async () => {
+    const shell = boot()
+    shell.send({ type: 'ready' })
+    await shell.settle()
+    const depth = history.length
+    shell.send({ type: 'ready', path: HOME + '?_reload=1' })
+    await shell.settle()
+    expect(history.length).toBe(depth)
+    expect(shell.path()).toBe(HOME)
+    expect(new URL(current().src).pathname).toBe(HOME)
     expect(new URL(current().src).searchParams.get('_reload')).toBe('1')
   })
 
