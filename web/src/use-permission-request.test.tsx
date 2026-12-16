@@ -569,6 +569,52 @@ describe('usePermissionRequest', () => {
     expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
     expect(nameCall()).toBeUndefined()
   })
+
+  // Asked on the frame's channel, a refusal answers at once, so the app's
+  // promise settles rather than waiting out its own timeout.
+  function sendOnChannel(data: Record<string, unknown>) {
+    const reply = vi.fn()
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('mochi-frame-request', {
+          detail: { data: { type: 'request-permission', ...data }, reply },
+        })
+      )
+    })
+    return reply
+  }
+
+  it('answers denied on the channel when the shell app id is unavailable', () => {
+    render(<TestComponent />)
+    const reply = sendOnChannel({ id: 101, permission: 'accounts/read' })
+    expect(reply).toHaveBeenCalledWith({
+      type: 'permission-result',
+      id: 101,
+      result: 'denied',
+    })
+    expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
+    expect(nameCall()).toBeUndefined()
+  })
+
+  it('answers denied on the channel for an over-long permission', () => {
+    render(<TestComponent />)
+    ;(
+      window as unknown as { __mochi_shell?: { appId?: string } }
+    ).__mochi_shell = { appId: 'feeds' }
+    const reply = sendOnChannel({ id: 102, permission: 'x'.repeat(257) })
+    expect(reply).toHaveBeenCalledWith({
+      type: 'permission-result',
+      id: 102,
+      result: 'denied',
+    })
+    expect(nameCall()).toBeUndefined()
+  })
+
+  it('cannot answer a refused request that carries no id', () => {
+    render(<TestComponent />)
+    const reply = sendOnChannel({ permission: 'accounts/read' })
+    expect(reply).not.toHaveBeenCalled()
+  })
 })
 
 // Shell-driven consent: shell.js (same top window) asks for the user's grant

@@ -991,7 +991,7 @@ describe('shell token: a response from before a navigation is dead on arrival', 
     expect(refreshes).toEqual([])
   })
 
-  it('carries the refresh on for a frame replaced in its app whose own mint failed', async () => {
+  it('keeps refreshing a frame replaced in its app whose own mint failed, on the timer its swap armed', async () => {
     vi.useFakeTimers()
     const frames = watch_frames()
     const tokens = deferredTokens()
@@ -1016,8 +1016,9 @@ describe('shell token: a response from before a navigation is dead on arrival', 
     tokens.take('feeds').reject(new Error('mint failed'))
     await shell.settle()
 
-    // The refresh lands for the frame it is no longer for, and goes nowhere;
-    // ten minutes on, the next is the new frame's.
+    // The swap moved the navigation epoch, so the refresh in flight lands
+    // for the frame it is no longer for and is dropped; the swap armed a
+    // refresh of its own, so ten minutes on, the next is the new frame's.
     refresh.resolve({ app: 'feeds-entity', token: 'feeds-token' })
     await shell.settle()
     vi.advanceTimersByTime(10 * 60 * 1000)
@@ -2652,6 +2653,9 @@ describe('shell token: only to the page the shell asked for', () => {
     sendFrom(current(), { type: 'navigate-external', url: '/settings' })
     await shell.settle()
     const settings = current()
+    // The frame the navigation made, not the feeds frame: its 'ready'
+    // naming /settings/ is then a redirect judged with a fresh count.
+    expect(new URL(settings.src).pathname).toBe('/settings')
     sendFrom(settings, { type: 'ready', path: '/settings/' })
     await shell.settle()
     // THE POINT: it is loaded where it says it is all the same.

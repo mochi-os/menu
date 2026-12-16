@@ -766,13 +766,6 @@
                 // Navigated while the fetch was in flight: this token belongs
                 // to the previous app, and the current iframe must not see it.
                 if (epoch !== navigationEpoch) return;
-                // The frame was replaced in the same app: its own 'ready'
-                // arms its refresh, unless its mint failed, when this one
-                // carries on for it.
-                if (frame !== iframe) {
-                    if (!tokenRefreshTimer) scheduleTokenRefresh(appName);
-                    return;
-                }
                 if (frameState(frame).page !== page) return;
                 // On the page's own channel, which no page the frame loads
                 // after it can hear: a page without one is handed nothing,

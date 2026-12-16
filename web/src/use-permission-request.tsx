@@ -154,10 +154,22 @@ export function usePermissionRequest() {
       const appId = (
         window as unknown as { __mochi_shell?: { appId?: string } }
       ).__mochi_shell?.appId
-      if (!appId) return
+      // A refusal below answers 'denied' wherever the message carries an id
+      // to answer, as the admission refusal does.
+      const id =
+        typeof data.id === 'number' && Number.isFinite(data.id) ? data.id : null
+      if (!appId) {
+        if (id !== null)
+          reply({ type: 'permission-result', id, result: 'denied' })
+        return
+      }
 
       const request = parsePermissionRequest(data)
-      if (!request) return
+      if (!request) {
+        if (id !== null)
+          reply({ type: 'permission-result', id, result: 'denied' })
+        return
+      }
 
       if (!admit(appId)) {
         reply({ type: 'permission-result', id: request.id, result: 'denied' })
