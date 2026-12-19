@@ -1229,10 +1229,21 @@
             }
             var headers = [];
             response.headers.forEach(function(value, name) { headers.push([name, value]); });
+            var maximum = fetchMaximum(data.maximum, response.ok);
+            // A frame that asks for a Blob is answered one, its bytes kept by
+            // the browser rather than in this page's memory or the frame's, as
+            // on the direct path. A failure's body stays bytes: the frame
+            // reads it as the server's account of the failure.
+            var blob = data.blob === true && response.ok;
             return fetchBody(response, data.progress === true ? function(received) {
                 send({ type: 'fetch.progress', id: id, received: received });
-            } : null).then(function(buffer) {
-                answer({ status: response.status, statusText: response.statusText, headers: headers, body: buffer }, [buffer]);
+            } : null, maximum, blob).then(function(body) {
+                if (!body) {
+                    answer({ large: maximum });
+                    return;
+                }
+                // A Blob is cloned by reference; an ArrayBuffer is handed over.
+                answer({ status: response.status, statusText: response.statusText, headers: headers, body: body }, blob ? [] : [body]);
             });
         }).catch(function() {
             answer({ failed: true });
@@ -1242,12 +1253,39 @@
         });
     }
 
-    // A response's body, read whole. A frame that asked for progress hears how
-    // many bytes have come so far, at most every tenth of a second: a large
-    // download carried here shows no movement in the frame otherwise, and Air
-    // calls a load that shows none for 20 s stalled.
-    function fetchBody(response, progress) {
-        if (!progress || !response.body || !response.body.getReader) return response.arrayBuffer();
+    // The most bytes of an answer the frame reads whole, as its request names
+    // them (readable in lib/web's http.ts): a failure's (refusal) or a
+    // success's (answer). Undefined where it names none: a page built before
+    // the maximum, or a request for a Blob, which the page holds to none.
+    function fetchMaximum(maximum, ok) {
+        if (!maximum || typeof maximum !== 'object') return undefined;
+        var value = ok ? maximum.answer : maximum.refusal;
+        // Below nothing is nothing, as the page's own reader holds it.
+        return typeof value === 'number' && !isNaN(value) ? Math.max(0, value) : undefined;
+    }
+
+    // A response's body, read whole, or null once past maximum bytes where
+    // there is one: the rest is never read, so an answer carrying what a peer
+    // relayed cannot run this page out of memory before the frame refuses it.
+    // A frame that asked for progress hears how many bytes have come so far,
+    // at most every tenth of a second: a large download carried here shows no
+    // movement in the frame otherwise, and Air calls a load that shows none
+    // for 20 s stalled. As a Blob where blob is set, made from the response or
+    // the chunks read, never from a joined copy of them.
+    function fetchBody(response, progress, maximum, blob) {
+        var bounded = typeof maximum === 'number';
+        if (!response.body || !response.body.getReader || (!bounded && !progress)) {
+            // No stream to read in steps, or nothing to read in steps for:
+            // read whole, and still held to any maximum.
+            if (blob) {
+                return response.blob().then(function(whole) {
+                    return bounded && whole.size > maximum ? null : whole;
+                });
+            }
+            return response.arrayBuffer().then(function(buffer) {
+                return bounded && buffer.byteLength > maximum ? null : buffer;
+            });
+        }
         var reader = response.body.getReader();
         var chunks = [];
         var received = 0;
@@ -1255,16 +1293,24 @@
         function pump() {
             return reader.read().then(function(step) {
                 if (step.done) {
+                    if (blob) {
+                        if (progress) progress(received);
+                        return new Blob(chunks, { type: response.headers.get('Content-Type') || '' });
+                    }
                     var buffer = new Uint8Array(received);
                     var at = 0;
                     chunks.forEach(function(chunk) { buffer.set(chunk, at); at += chunk.length; });
-                    progress(received);
+                    if (progress) progress(received);
                     return buffer.buffer;
                 }
-                chunks.push(step.value);
                 received += step.value.length;
+                if (bounded && received > maximum) {
+                    reader.cancel().catch(function() {});
+                    return null;
+                }
+                chunks.push(step.value);
                 var now = Date.now();
-                if (now - told >= 100) {
+                if (progress && now - told >= 100) {
                     told = now;
                     progress(received);
                 }

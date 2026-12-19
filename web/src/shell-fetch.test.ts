@@ -272,6 +272,304 @@ describe('shell fetch: carries the frame’s requests in its own app', () => {
   })
 })
 
+// An answer is held whole in this page before the frame has it, and a JSON
+// answer can carry what a peer relayed: the shell reads no further than the
+// maximum the frame's request names, a failure's or a success's.
+describe('shell fetch: holds an answer to the frame’s maximum', () => {
+  const maximum = { answer: 2500, refusal: 1500 }
+
+  // A body of count 1000-byte chunks, each made only when read, and what
+  // became of it.
+  function chunked(count: number, status = 200) {
+    const record = { pulled: 0, cancelled: false }
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          if (record.pulled === count) {
+            controller.close()
+            return
+          }
+          record.pulled++
+          controller.enqueue(new Uint8Array(1000).fill(7))
+        },
+        cancel() {
+          record.cancelled = true
+        },
+      },
+      { highWaterMark: 0 }
+    )
+    return { response: new Response(stream, { status }), record }
+  }
+
+  function ask(
+    shell: ReturnType<typeof boot>,
+    id: number,
+    extra: Record<string, unknown> = {}
+  ) {
+    shell.send({
+      type: 'fetch',
+      id,
+      url: '/feeds/-/list',
+      method: 'GET',
+      headers: [],
+      ...extra,
+    })
+  }
+
+  it('answers one past it as too large, and reads no further', async () => {
+    const { response, record } = chunked(10)
+    const shell = boot(() => Promise.resolve(response))
+    ask(shell, 60, { maximum })
+    await vi.waitFor(() => expect(shell.results()).toHaveLength(1))
+    expect(shell.results()).toEqual([
+      { type: 'fetch.result', id: 60, large: 2500 },
+    ])
+    // THE POINT: the rest of the body is never read into this page.
+    expect(record.cancelled).toBe(true)
+    expect(record.pulled).toBeLessThan(10)
+  })
+
+  it('answers one within it whole, reporting its progress', async () => {
+    const { response, record } = chunked(2)
+    const shell = boot(() => Promise.resolve(response))
+    ask(shell, 61, { maximum, progress: true })
+    await vi.waitFor(() => expect(shell.results()).toHaveLength(1))
+    const [result] = shell.results()
+    expect(result).toMatchObject({ id: 61, status: 200 })
+    expect((result.body as ArrayBuffer).byteLength).toBe(2000)
+    expect(record.cancelled).toBe(false)
+    const progress = shell.posted
+      .filter((p) => p.message.type === 'fetch.progress')
+      .map((p) => p.message)
+    expect(progress[progress.length - 1]).toMatchObject({
+      id: 61,
+      received: 2000,
+    })
+  })
+
+  it('holds a failure to the refusal’s maximum', async () => {
+    const long = chunked(2, 500)
+    const short = chunked(1, 500)
+    const responses = [long.response, short.response]
+    const shell = boot(() => Promise.resolve(responses.shift()))
+    ask(shell, 62, { maximum })
+    await vi.waitFor(() => expect(shell.results()).toHaveLength(1))
+    ask(shell, 63, { maximum })
+    await vi.waitFor(() => expect(shell.results()).toHaveLength(2))
+    const [first, second] = shell.results()
+    expect(first).toEqual({ type: 'fetch.result', id: 62, large: 1500 })
+    expect(long.record.cancelled).toBe(true)
+    expect(second).toMatchObject({ id: 63, status: 500 })
+    expect((second.body as ArrayBuffer).byteLength).toBe(1000)
+  })
+
+  it('holds a body it cannot read in steps to it too', async () => {
+    const shell = boot(() =>
+      Promise.resolve({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        headers: new Headers(),
+        body: null,
+        arrayBuffer: () => Promise.resolve(new ArrayBuffer(3000)),
+      })
+    )
+    ask(shell, 64, { maximum })
+    await vi.waitFor(() => expect(shell.results()).toHaveLength(1))
+    expect(shell.results()).toEqual([
+      { type: 'fetch.result', id: 64, large: 2500 },
+    ])
+  })
+
+  it('holds a body to nothing for a maximum below nothing', async () => {
+    const { response, record } = chunked(1)
+    const shell = boot(() => Promise.resolve(response))
+    ask(shell, 68, { maximum: { answer: -5, refusal: -5 } })
+    await vi.waitFor(() => expect(shell.results()).toHaveLength(1))
+    expect(shell.results()).toEqual([
+      { type: 'fetch.result', id: 68, large: 0 },
+    ])
+    expect(record.cancelled).toBe(true)
+  })
+
+  // A download's success is held to none, its failure to the refusal's.
+  it('holds only a failure for a request that names a refusal alone', async () => {
+    const whole = chunked(10)
+    const refused = chunked(2, 500)
+    const responses = [whole.response, refused.response]
+    const shell = boot(() => Promise.resolve(responses.shift()))
+    ask(shell, 66, { maximum: { refusal: 1500 } })
+    await vi.waitFor(() => expect(shell.results()).toHaveLength(1))
+    ask(shell, 67, { maximum: { refusal: 1500 } })
+    await vi.waitFor(() => expect(shell.results()).toHaveLength(2))
+    const [first, second] = shell.results()
+    expect(first).toMatchObject({ id: 66, status: 200 })
+    expect((first.body as ArrayBuffer).byteLength).toBe(10000)
+    expect(second).toEqual({ type: 'fetch.result', id: 67, large: 1500 })
+  })
+
+  it('reads one whole for a request that names none', async () => {
+    const { response, record } = chunked(10)
+    const shell = boot(() => Promise.resolve(response))
+    ask(shell, 65)
+    await vi.waitFor(() => expect(shell.results()).toHaveLength(1))
+    const [result] = shell.results()
+    expect(result).toMatchObject({ id: 65, status: 200 })
+    expect((result.body as ArrayBuffer).byteLength).toBe(10000)
+    expect(record.cancelled).toBe(false)
+  })
+})
+
+// A Blob's bytes are the browser's to keep, as on the direct path: the shell
+// answers a frame asking for one with a Blob, never a copy of its bytes held
+// in this page, and the frame receives it without one either.
+describe('shell fetch: answers a Blob request with a Blob', () => {
+  // A body of the given 1000-byte chunks, the kth filled with fill[k], each
+  // made only when read.
+  function chunked(fill: number[], status = 200) {
+    const record = { pulled: 0, cancelled: false }
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          if (record.pulled === fill.length) {
+            controller.close()
+            return
+          }
+          controller.enqueue(new Uint8Array(1000).fill(fill[record.pulled++]))
+        },
+        cancel() {
+          record.cancelled = true
+        },
+      },
+      { highWaterMark: 0 }
+    )
+    const response = new Response(stream, {
+      status,
+      headers: { 'Content-Type': 'image/png' },
+    })
+    return { response, record }
+  }
+
+  function ask(
+    shell: ReturnType<typeof boot>,
+    id: number,
+    extra: Record<string, unknown> = {}
+  ) {
+    shell.send({
+      type: 'fetch',
+      id,
+      url: '/feeds/-/attachments/x',
+      method: 'GET',
+      headers: [],
+      blob: true,
+      maximum: { refusal: 1500 },
+      ...extra,
+    })
+  }
+
+  function bytes(blob: Blob): Promise<Uint8Array> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () =>
+        resolve(new Uint8Array(reader.result as ArrayBuffer))
+      reader.onerror = () => reject(reader.error)
+      reader.readAsArrayBuffer(blob)
+    })
+  }
+
+  function sent(shell: ReturnType<typeof boot>, message: unknown) {
+    return shell.posted.find((p) => p.message === message)?.transfer
+  }
+
+  it('answers with the response’s own Blob, reading none of it here', async () => {
+    const stream = chunked([7, 7, 7])
+    const whole = new Blob([new Uint8Array(3000).fill(7)], {
+      type: 'image/png',
+    })
+    const response = {
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: new Headers({ 'Content-Type': 'image/png' }),
+      body: stream.response.body,
+      blob: vi.fn(() => Promise.resolve(whole)),
+      arrayBuffer: vi.fn(() => Promise.resolve(new ArrayBuffer(3000))),
+    }
+    const shell = boot(() => Promise.resolve(response))
+    ask(shell, 80)
+    await vi.waitFor(() => expect(shell.results()).toHaveLength(1))
+    const [result] = shell.results()
+    expect(result).toMatchObject({ id: 80, status: 200 })
+    expect(result.body).toBe(whole)
+    // THE POINT: no byte of it is read into this page.
+    expect(response.arrayBuffer).not.toHaveBeenCalled()
+    expect(stream.record.pulled).toBe(0)
+    // A Blob is cloned by reference, not handed over.
+    expect(sent(shell, result)).toEqual([])
+  })
+
+  it('builds it from the chunks read for one it reports progress for, joining none', async () => {
+    const { response } = chunked([1, 2, 3])
+    const shell = boot(() => Promise.resolve(response))
+    const join = vi.spyOn(Uint8Array.prototype, 'set')
+    let joined = -1
+    ask(shell, 81, { progress: true })
+    await vi
+      .waitFor(() => expect(shell.results()).toHaveLength(1))
+      .finally(() => {
+        // Counted before restoring, which clears the calls.
+        joined = join.mock.calls.length
+        join.mockRestore()
+      })
+    expect(joined).toBe(0)
+    const [result] = shell.results()
+    expect(result).toMatchObject({ id: 81, status: 200 })
+    expect(result.body).toBeInstanceOf(Blob)
+    const body = result.body as Blob
+    expect(body.size).toBe(3000)
+    expect(body.type).toBe('image/png')
+    const read = await bytes(body)
+    expect([read[0], read[1000], read[2000], read[2999]]).toEqual([1, 2, 3, 3])
+    expect(sent(shell, result)).toEqual([])
+    const progress = shell.posted
+      .filter((p) => p.message.type === 'fetch.progress')
+      .map((p) => p.message)
+    expect(progress[progress.length - 1]).toMatchObject({
+      id: 81,
+      received: 3000,
+    })
+  })
+
+  it('still stops at a maximum the request names for its success', async () => {
+    const { response, record } = chunked([7, 7, 7, 7, 7, 7, 7, 7, 7, 7])
+    const shell = boot(() => Promise.resolve(response))
+    ask(shell, 82, { maximum: { answer: 2500, refusal: 1500 } })
+    await vi.waitFor(() => expect(shell.results()).toHaveLength(1))
+    expect(shell.results()).toEqual([
+      { type: 'fetch.result', id: 82, large: 2500 },
+    ])
+    expect(record.cancelled).toBe(true)
+  })
+
+  // The frame reads a failure's body as the server's account of it.
+  it('answers its failure as bytes, held to the refusal’s maximum', async () => {
+    const long = chunked([7, 7], 500)
+    const short = chunked([7], 500)
+    const responses = [long.response, short.response]
+    const shell = boot(() => Promise.resolve(responses.shift()))
+    ask(shell, 83)
+    await vi.waitFor(() => expect(shell.results()).toHaveLength(1))
+    ask(shell, 84)
+    await vi.waitFor(() => expect(shell.results()).toHaveLength(2))
+    const [first, second] = shell.results()
+    expect(first).toEqual({ type: 'fetch.result', id: 83, large: 1500 })
+    expect(long.record.cancelled).toBe(true)
+    expect(second).toMatchObject({ id: 84, status: 500 })
+    expect((second.body as ArrayBuffer).byteLength).toBe(1000)
+    expect(sent(shell, second)).toEqual([second.body])
+  })
+})
+
 // Off-origin forms, and on-origin ones in another app: an origin check alone
 // passes the second group.
 const REFUSED_URLS = [
