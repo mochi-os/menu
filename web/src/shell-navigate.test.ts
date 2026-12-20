@@ -2566,7 +2566,7 @@ describe('shell token: only to the page the shell asked for', () => {
     const shell = boot()
     const first = new URL(shell.iframe.src).searchParams.get('_frame')
     offerChannel(shell.iframe)
-    shell.send({ type: 'navigate-external', url: '/settings/' })
+    askOnChannel(shell.iframe, { type: 'navigate-external', url: '/settings/' })
     await shell.settle()
     const settings = current()
     expect(settings).not.toBe(shell.iframe)
@@ -2609,7 +2609,7 @@ describe('shell token: only to the page the shell asked for', () => {
     frameShim.enabled = false
     const shell = boot()
     offerChannel(shell.iframe)
-    shell.send({ type: 'navigate-external', url: '/settings' })
+    askOnChannel(shell.iframe, { type: 'navigate-external', url: '/settings' })
     await shell.settle()
     const settings = current()
     const depth = history.length
@@ -2649,8 +2649,9 @@ describe('shell token: only to the page the shell asked for', () => {
 
     // A fresh navigation, whose page is redirected once. The frame's page
     // offers its channel, without which the navigation is refused.
-    offerChannel(current())
-    sendFrom(current(), { type: 'navigate-external', url: '/settings' })
+    const feeds = current()
+    offerChannel(feeds)
+    askOnChannel(feeds, { type: 'navigate-external', url: '/settings' })
     await shell.settle()
     const settings = current()
     // The frame the navigation made, not the feeds frame: its 'ready'
@@ -2893,14 +2894,14 @@ describe('shell token: only to the page the shell asked for', () => {
     expect(shell.path()).toBe(HOME)
 
     offerChannel(shell.iframe)
-    shell.send({ type: 'navigate', path: '/feeds/elsewhere' })
+    askOnChannel(shell.iframe, { type: 'navigate', path: '/feeds/elsewhere' })
     await shell.settle()
     expect(shell.path()).toBe('/feeds/elsewhere')
   })
 
   // A page the frame navigated to holds the frame's window until the frame's
   // load event says it has gone, which in Chrome is the page's own to delay.
-  it('takes chrome on the page’s channel, and none through the window once it has', async () => {
+  it('takes chrome on the page’s channel, and none through the window', async () => {
     frameShim.enabled = false
     const shell = boot()
     const heard: unknown[] = []
@@ -2911,6 +2912,15 @@ describe('shell token: only to the page the shell asked for', () => {
     expect(ofType(heard, 'init')).toEqual([
       expect.objectContaining({ chrome: true }),
     ])
+    const title = document.title
+
+    // THE POINT: before the page has sent any chrome on its channel too,
+    // what comes through the window moves nothing.
+    shell.send({ type: 'title', title: 'Sign in again' })
+    shell.send({ type: 'navigate', path: '/feeds/elsewhere' })
+    await shell.settle()
+    expect(document.title).toBe(title)
+    expect(shell.path()).toBe(HOME)
 
     askOnChannel(shell.iframe, { type: 'title', title: 'Feeds' })
     askOnChannel(shell.iframe, { type: 'navigate', path: '/feeds/a' })

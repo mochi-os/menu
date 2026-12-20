@@ -1354,7 +1354,7 @@
     function frameState(frame) {
         var state = frameStates.get(frame);
         if (!state) {
-            state = { answered: false, page: 0, loads: 0, ports: [], channel: null, chrome: false };
+            state = { answered: false, page: 0, loads: 0, ports: [], channel: null };
             frameStates.set(frame, state);
         }
         return state;
@@ -1438,9 +1438,6 @@
     var MENU_REQUESTS = { 'request-permission': true, 'push-subscribe': true, 'push-status': true, 'push-unsubscribe': true };
     function frameRequest(data, channel) {
         if (CHROME_MESSAGES[data.type]) {
-            // The page speaks chrome on its channel from now on, and nothing
-            // through the frame's window moves the chrome in its name.
-            frameState(iframe).chrome = true;
             frameChrome(data, function(msg) { postToChannel(channel, msg); });
             return;
         }
@@ -1516,9 +1513,7 @@
     }
 
     // A message that moves the shell's chrome (CHROME_MESSAGES), from the page
-    // on screen: on its channel (frameRequest), or through the frame's window
-    // from a page built before chrome moved onto the channel. reply answers
-    // the way it came.
+    // on screen, on its channel (frameRequest). reply answers on the channel.
     function frameChrome(data, reply) {
         switch (data.type) {
             case 'navigate':
@@ -1673,10 +1668,9 @@
 
     // The messages that move the shell's own chrome - the top URL, the title,
     // the menu, the leave prompt, the theme and language - taken on the
-    // page's own channel (frameRequest), and through the window only from a
-    // frame whose page offered its channel and has sent no chrome on it (a
-    // page built before chrome moved onto the channel): a page the shell did
-    // not ask for cannot dress the shell as it likes around itself.
+    // page's own channel alone (frameRequest): a page the shell did not ask
+    // for, which cannot reach the channel, cannot dress the shell as it likes
+    // around itself.
     var CHROME_MESSAGES = {
         'navigate': true, 'navigate-external': true, 'navigate-top': true, 'navigate-back': true,
         'unsaved': true, 'leave-answer': true, 'title': true, 'sidebar-state': true,
@@ -3138,13 +3132,9 @@
             return;
         }
         if (CHROME_MESSAGES[data.type]) {
-            // Through the window from a frame whose page offered its channel,
-            // for a page built before chrome moved onto the channel: such a
-            // page sends it nowhere else. A page that has sent chrome on its
-            // channel sends none through the window, so what comes that way
-            // is another page's the frame holds now, and moves nothing.
-            var chromeState = frameState(iframe);
-            if (chromeState.channel && !chromeState.chrome) frameChrome(data, postToIframe);
+            // Through the window it may come from any page the frame holds;
+            // the page the shell loaded sends chrome on its channel alone, so
+            // what comes this way moves nothing.
             return;
         }
 

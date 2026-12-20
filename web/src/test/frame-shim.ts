@@ -12,7 +12,9 @@
 // carries - the app's storage, the clipboard, downloads, passkeys, the
 // microphone, the camera, a grant, push - is taken off the window and put on
 // the channel, as shellRequest sends it; where no shell took the channel, a
-// grant's or push's goes to the menu app as the shell hands it on.
+// grant's or push's goes to the menu app as the shell hands it on. So is
+// what moves the shell's chrome, as shellChrome sends it; where no shell
+// took the channel it stays on the window, which the shell does not hear.
 
 export type Channel = {
   postMessage: (message: unknown, transfer?: Transferable[]) => void
@@ -48,6 +50,24 @@ const REQUESTS = new Set([
   'camera.start',
   'camera.stop',
   'camera.probe',
+])
+// What moves the shell's chrome (shell.js, CHROME_MESSAGES).
+const CHROME = new Set([
+  'navigate',
+  'navigate-external',
+  'navigate-top',
+  'navigate-back',
+  'unsaved',
+  'leave-answer',
+  'title',
+  'sidebar-state',
+  'sidebar-present',
+  'immersive',
+  'overlay',
+  'theme-set',
+  'color-theme-set',
+  'locale-set',
+  'language-set',
 ])
 
 /** The frame whose window is source, among the page's frames. */
@@ -114,9 +134,16 @@ window.addEventListener(
     const frame = frameOf(event.source)
     if (!frame) return
     if (!channels.has(frame)) offerChannel(frame)
-    if (typeof data.type !== 'string' || !REQUESTS.has(data.type)) return
-    event.stopImmediatePropagation()
+    if (typeof data.type !== 'string') return
     const channel = channels.get(frame)
+    if (CHROME.has(data.type)) {
+      if (!channel?.onmessage) return
+      event.stopImmediatePropagation()
+      channel.onmessage({ data })
+      return
+    }
+    if (!REQUESTS.has(data.type)) return
+    event.stopImmediatePropagation()
     if (channel?.onmessage) {
       channel.onmessage({ data })
       return
