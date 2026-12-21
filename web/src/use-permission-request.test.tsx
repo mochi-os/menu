@@ -569,6 +569,52 @@ describe('usePermissionRequest', () => {
     expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
     expect(nameCall()).toBeUndefined()
   })
+
+  // Asked on the frame's channel, a refusal answers at once, so the app's
+  // promise settles rather than waiting out its own timeout.
+  function sendOnChannel(data: Record<string, unknown>) {
+    const reply = vi.fn()
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('mochi-frame-request', {
+          detail: { data: { type: 'request-permission', ...data }, reply },
+        })
+      )
+    })
+    return reply
+  }
+
+  it('answers denied on the channel when the shell app id is unavailable', () => {
+    render(<TestComponent />)
+    const reply = sendOnChannel({ id: 101, permission: 'accounts/read' })
+    expect(reply).toHaveBeenCalledWith({
+      type: 'permission-result',
+      id: 101,
+      result: 'denied',
+    })
+    expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
+    expect(nameCall()).toBeUndefined()
+  })
+
+  it('answers denied on the channel for an over-long permission', () => {
+    render(<TestComponent />)
+    ;(
+      window as unknown as { __mochi_shell?: { appId?: string } }
+    ).__mochi_shell = { appId: 'feeds' }
+    const reply = sendOnChannel({ id: 102, permission: 'x'.repeat(257) })
+    expect(reply).toHaveBeenCalledWith({
+      type: 'permission-result',
+      id: 102,
+      result: 'denied',
+    })
+    expect(nameCall()).toBeUndefined()
+  })
+
+  it('cannot answer a refused request that carries no id', () => {
+    render(<TestComponent />)
+    const reply = sendOnChannel({ permission: 'accounts/read' })
+    expect(reply).not.toHaveBeenCalled()
+  })
 })
 
 // Shell-driven consent: shell.js (same top window) asks for the user's grant
@@ -1346,7 +1392,9 @@ describe('usePermissionRequest dismisses on a cross-app navigation', () => {
     expect(grantCall()).toBeUndefined()
   })
 
-  it('does not spend the denial cooldown, because the user never refused', async () => {
+  // The app's own navigation closes its dialog: unrecorded, it opened a fresh
+  // one as often as it liked, choosing each time when Allow armed.
+  it('spends the denial cooldown, whoever closed the dialog', async () => {
     render(<TestComponent />)
 
     sendPermissionRequest({
@@ -1361,10 +1409,24 @@ describe('usePermissionRequest dismisses on a cross-app navigation', () => {
     navigated(null)
     expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
 
-    // Back on the same app, the same question may be put again.
+    // Past the inter-dialog gap, so the cooldown is the only thing refusing it.
     advance(1000)
-    sendPermissionRequest({
+    const { postMessage } = sendPermissionRequest({
       id: 2,
+      app: 'feeds',
+      permission: 'accounts/read',
+      restricted: false,
+    })
+    expect(screen.queryByText('Permission request')).not.toBeInTheDocument()
+    expect(postMessage).toHaveBeenCalledWith(
+      { type: 'permission-result', id: 2, result: 'denied' },
+      '*'
+    )
+
+    // Its first step only: once it has passed, the app may ask again.
+    advance(61_000)
+    sendPermissionRequest({
+      id: 3,
       app: 'feeds',
       permission: 'accounts/read',
       restricted: false,
