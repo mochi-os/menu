@@ -61,6 +61,7 @@ const CHROME = new Set([
   'leave-answer',
   'title',
   'sidebar-state',
+  'sidebar-width',
   'sidebar-present',
   'immersive',
   'overlay',
