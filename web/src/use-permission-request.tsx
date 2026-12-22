@@ -154,10 +154,22 @@ export function usePermissionRequest() {
       const appId = (
         window as unknown as { __mochi_shell?: { appId?: string } }
       ).__mochi_shell?.appId
-      if (!appId) return
+      // A refusal below answers 'denied' wherever the message carries an id
+      // to answer, as the admission refusal does.
+      const id =
+        typeof data.id === 'number' && Number.isFinite(data.id) ? data.id : null
+      if (!appId) {
+        if (id !== null)
+          reply({ type: 'permission-result', id, result: 'denied' })
+        return
+      }
 
       const request = parsePermissionRequest(data)
-      if (!request) return
+      if (!request) {
+        if (id !== null)
+          reply({ type: 'permission-result', id, result: 'denied' })
+        return
+      }
 
       if (!admit(appId)) {
         reply({ type: 'permission-result', id: request.id, result: 'denied' })
@@ -285,15 +297,18 @@ export function usePermissionRequest() {
   // rather than grant it is asked again over unrelated content. Denied is the
   // honest answer: they did not say yes.
   //
-  // No cooldown recorded. The user never refused; the app lost its turn.
+  // Recorded as a refusal, the cooldown's first step: the app's own
+  // navigation can close its dialog, and left unrecorded it could open a
+  // fresh one as often as it chose, each with Allow arming when it chose. A
+  // user who really did move away loses only the app's next ask for a while.
   useEffect(() => {
     function handleAppChange() {
-      if (active.current) respond('denied')
+      if (active.current) refuse()
     }
     window.addEventListener('mochi-shell-app-changed', handleAppChange)
     return () =>
       window.removeEventListener('mochi-shell-app-changed', handleAppChange)
-  }, [respond])
+  }, [refuse])
 
   // The dialog died in render, so the user was never asked. Answer denied and
   // free the slot: the request cannot be granted, and leaving it occupying the

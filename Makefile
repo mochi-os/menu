@@ -33,16 +33,21 @@ clean:
 # Only paths made of these characters go in a list of prerequisites. make
 # reads a ';' in the expanded list as the start of a recipe, so a file the
 # build named `x;command;#.ts` would have make, which runs outside the
-# sandbox, run that command; whitespace would split a name. Every name the
-# apps use (TanStack's $param routes included) is made of them.
+# sandbox, run that command; whitespace would split a name. TanStack's $param
+# routes are made of them; its (group) routes, such as (errors)/401.tsx, are
+# not, and make reads a '(' in a prerequisite as an archive member.
 plain = ! -path '*[!A-Za-z0-9._/@+,$$~-]*'
+unplain = -path '*[!A-Za-z0-9._/@+,$$~-]*'
 
 # Everything the web build reads: the source and public trees, the shared
 # library (its build configuration included), the files at the top of web/
 # (index.html, package.json, the vite and tsconfig files) and the workspace
-# lockfile.
-web/dist/index.html: $(shell LC_ALL=C find web/src web/public ../../lib/web/src -type f $(plain) 2>/dev/null) $(shell LC_ALL=C find web -maxdepth 1 -type f $(plain) 2>/dev/null) $(wildcard ../../pnpm-lock.yaml)
+# lockfile. A file left out of the list still rebuilds: when one is newer than
+# the build, the list gains FORCE, and never the file's name.
+web/dist/index.html: $(shell LC_ALL=C find web/src web/public ../../lib/web/src -type f $(plain) 2>/dev/null) $(shell LC_ALL=C find web -maxdepth 1 -type f $(plain) 2>/dev/null) $(wildcard ../../pnpm-lock.yaml) $(if $(shell LC_ALL=C find web/src web/public ../../lib/web/src -type f $(unplain) -newer web/dist/index.html -print -quit 2>/dev/null),FORCE)
 	bash -c 'cd web && "$(SAFE_PNPM)" run build'
+
+FORCE:
 
 # A zip made in the build sandbox, as the umbrella's `make zip` makes it: zip
 # follows links, and outside the sandbox one the build left could copy a file

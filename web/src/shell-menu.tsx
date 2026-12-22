@@ -196,6 +196,10 @@ export function MochiShellMenu() {
     (n: Notification) => n.read === 0
   )
   const unreadCount = unreadNotifications.length
+  // The badge's count, in the user's number format; past 99 the catalogue
+  // says where the sign goes.
+  const count = formatNumber(Math.min(unreadCount, 99))
+  const unreadBadge = unreadCount > 99 ? t`${count}+` : count
 
   // 'avatar-set' from the people app: the avatar URL is cached for five
   // minutes, so re-render with the new version token. Only the loaded app
@@ -284,7 +288,7 @@ export function MochiShellMenu() {
       />
       {unreadCount > 0 && (
         <span className='bg-notification text-notification-foreground absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-medium'>
-          {unreadCount > 99 ? '99+' : unreadCount}
+          {unreadBadge}
         </span>
       )}
     </button>
@@ -498,7 +502,7 @@ export function MochiShellMenu() {
                 />
                 {unreadCount > 0 && (
                   <span className='bg-notification text-notification-foreground absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-medium'>
-                    {unreadCount > 99 ? '99+' : unreadCount}
+                    {unreadBadge}
                   </span>
                 )}
               </button>

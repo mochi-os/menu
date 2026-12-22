@@ -33,7 +33,12 @@ function boot(
   options: {
     app?: string | null
     granted?: boolean
-    token?: (app: string) => Promise<Record<string, unknown>>
+    // Given the request's app and its whole body, whose address names the
+    // frame the mint is for.
+    token?: (
+      app: string,
+      body: Record<string, unknown>
+    ) => Promise<Record<string, unknown>>
     path?: string
     // What /_/shell answers, asked at each request: null fails the request,
     // and a promise holds it until the test settles it.
@@ -73,9 +78,11 @@ function boot(
       }
       if (String(url).indexOf('/_/token') >= 0) {
         let bodyApp: string | null = null
+        let asked: Record<string, unknown> = {}
         try {
           const body = JSON.parse(init?.body ?? '{}')
           tokenBodies.push(body)
+          asked = body
           bodyApp = body.app ?? null
         } catch {
           bodyApp = null
@@ -84,7 +91,7 @@ function boot(
         // A token handler lets a test hold responses and release them out of
         // order — the ordering IS what the navigation-race tests exercise.
         if (options.token) {
-          return options.token(bodyApp ?? '').then((data) => ({
+          return options.token(bodyApp ?? '', asked).then((data) => ({
             ok: true,
             json: () => Promise.resolve(data),
           }))
@@ -347,22 +354,86 @@ describe('shell storage proxy namespaces by app', () => {
     })
   })
 
-  it('reads a value a shell before the id kept under the path, and clears it on remove', async () => {
+  // Shells before the id kept an app's values under its path. They move to
+  // the id's prefix once the id is known, so a value the app only ever reads
+  // (a pinned chat, a hidden calendar) survives, and nothing is left behind
+  // under the old prefix for a later shell to lose.
+  it('moves the values a shell before the id kept under the path to the id', async () => {
     localStorage.setItem('app:feeds:collapsed', 'true')
+    localStorage.setItem('app:feeds:pinned', '["a","b"]')
     const shell = boot({ app: 'feeds-entity' })
-    expect(await read(shell, 'collapsed', 1)).toBe('true')
-
-    // The id's own value wins over the old one.
-    shell.send({ type: 'storage.set', key: 'collapsed', value: 'false' })
     await shell.settle()
-    expect(await read(shell, 'collapsed', 2)).toBe('false')
-
-    // A remove takes both, or the old value would come back through the
-    // fallback.
-    shell.send({ type: 'storage.remove', key: 'collapsed' })
-    await shell.settle()
+    expect(localStorage.getItem('app:feeds-entity:collapsed')).toBe('true')
+    expect(localStorage.getItem('app:feeds-entity:pinned')).toBe('["a","b"]')
     expect(localStorage.getItem('app:feeds:collapsed')).toBeNull()
-    expect(await read(shell, 'collapsed', 3)).toBeNull()
+    expect(localStorage.getItem('app:feeds:pinned')).toBeNull()
+    expect(await read(shell, 'collapsed', 1)).toBe('true')
+  })
+
+  it('keeps a value the id already holds over the one the path kept', async () => {
+    localStorage.setItem('app:feeds:collapsed', 'true')
+    localStorage.setItem('app:feeds-entity:collapsed', 'false')
+    const shell = boot({ app: 'feeds-entity' })
+    expect(await read(shell, 'collapsed', 1)).toBe('false')
+    // The superseded copy goes too: left there it would never be read.
+    expect(localStorage.getItem('app:feeds:collapsed')).toBeNull()
+  })
+
+  it("moves only this app's path keys, not another app's or the shell's", async () => {
+    localStorage.setItem('app:feedsx:view', 'theirs')
+    localStorage.setItem('app:settings:view', 'theirs')
+    localStorage.setItem('shell:sidebar', 'open')
+    localStorage.setItem('app:feeds:view', 'mine')
+    const shell = boot({ app: 'feeds-entity' })
+    await shell.settle()
+    expect(localStorage.getItem('app:feeds-entity:view')).toBe('mine')
+    expect(localStorage.getItem('app:feedsx:view')).toBe('theirs')
+    expect(localStorage.getItem('app:settings:view')).toBe('theirs')
+    expect(localStorage.getItem('shell:sidebar')).toBe('open')
+  })
+
+  it('answers a read made before the id with the value the path kept', async () => {
+    localStorage.setItem('app:feeds:collapsed', 'true')
+    let mint: (data: Record<string, unknown>) => void = () => {}
+    const shell = boot({
+      token: () =>
+        new Promise((resolve) => {
+          mint = resolve
+        }),
+    })
+    shell.send({ type: 'storage.get', id: 9, key: 'collapsed' })
+    await shell.settle()
+    mint({ app: 'feeds-entity', token: 'app-token' })
+    await shell.settle()
+    expect(shell.posted).toContainEqual({
+      type: 'storage.result',
+      id: 9,
+      value: 'true',
+    })
+  })
+
+  it('reads and removes under the id alone once the values have moved', async () => {
+    const shell = boot({ app: 'feeds-entity' })
+    await shell.settle()
+    // Written after the move, as a page that never loaded the moved app
+    // might: nothing reads the old prefix any more.
+    localStorage.setItem('app:feeds:stale', 'old')
+    expect(await read(shell, 'stale', 1)).toBeNull()
+    localStorage.setItem('app:feeds-entity:gone', 'x')
+    shell.send({ type: 'storage.remove', key: 'gone' })
+    shell.send({ type: 'storage.remove', key: 'stale' })
+    await shell.settle()
+    expect(localStorage.getItem('app:feeds-entity:gone')).toBeNull()
+    expect(localStorage.getItem('app:feeds:stale')).toBe('old')
+  })
+
+  it('keeps the values of an app whose id is its path where they are', async () => {
+    // A development app's id can be its directory name, so the two prefixes
+    // are one: a move would read every key as already held and delete it.
+    localStorage.setItem('app:feeds:view', 'grid')
+    const shell = boot({ app: 'feeds' })
+    expect(await read(shell, 'view', 1)).toBe('grid')
+    expect(localStorage.getItem('app:feeds:view')).toBe('grid')
   })
 
   it("does not read another app's value", async () => {
@@ -920,7 +991,7 @@ describe('shell token: a response from before a navigation is dead on arrival', 
     expect(refreshes).toEqual([])
   })
 
-  it('carries the refresh on for a frame replaced in its app whose own mint failed', async () => {
+  it('keeps refreshing a frame replaced in its app whose own mint failed, on the timer its swap armed', async () => {
     vi.useFakeTimers()
     const frames = watch_frames()
     const tokens = deferredTokens()
@@ -945,8 +1016,9 @@ describe('shell token: a response from before a navigation is dead on arrival', 
     tokens.take('feeds').reject(new Error('mint failed'))
     await shell.settle()
 
-    // The refresh lands for the frame it is no longer for, and goes nowhere;
-    // ten minutes on, the next is the new frame's.
+    // The swap moved the navigation epoch, so the refresh in flight lands
+    // for the frame it is no longer for and is dropped; the swap armed a
+    // refresh of its own, so ten minutes on, the next is the new frame's.
     refresh.resolve({ app: 'feeds-entity', token: 'feeds-token' })
     await shell.settle()
     vi.advanceTimersByTime(10 * 60 * 1000)
@@ -1466,17 +1538,21 @@ describe('shell download: the app comes from the frame, not the top URL', () => 
 
     // THE POINT: the browser is handed the file's own address, which a
     // browser embedded in an app passes on to that app; a blob's it cannot.
+    // It carries the marker core answers a redirect to with a refusal.
     expect(links).toEqual([
-      { href: window.location.origin + '/feeds/report.csv', download: 'report.csv' },
+      {
+        href: window.location.origin + '/feeds/report.csv?_download=1',
+        download: 'report.csv',
+      },
     ])
     // The bytes are not fetched here: the one request for the address is the
-    // probe, a HEAD that follows no redirect.
+    // probe, a HEAD that follows no redirect, marked as the link is.
     const asked = vi
       .mocked(fetch)
       .mock.calls.filter(([u]) => String(u).includes('/feeds/report.csv'))
     expect(asked).toEqual([
       [
-        window.location.origin + '/feeds/report.csv',
+        window.location.origin + '/feeds/report.csv?_download=1',
         { method: 'HEAD', redirect: 'manual', credentials: 'same-origin' },
       ],
     ])
@@ -1516,6 +1592,51 @@ describe('shell download: the app comes from the frame, not the top URL', () => 
       id: 4,
       ok: false,
     })
+  })
+
+  // The page hears a download the server refused, as it did when the shell
+  // fetched the file itself, rather than being told it started.
+  it.each([401, 403, 404, 500])(
+    'follows no link for an address answered %i',
+    async (status) => {
+      const shell = boot()
+      await shell.start()
+      probe('/feeds/export', { type: 'basic', ok: false, status })
+
+      shell.send({ type: 'download', id: 6, url: '/feeds/export', name: 'x.zip' })
+      await shell.settle()
+
+      expect(followed('/feeds/export')).toBe(false)
+      expect(shell.posted).toContainEqual({
+        type: 'download.result',
+        id: 6,
+        ok: false,
+      })
+    }
+  )
+
+  // The app's own query goes as it wrote it; core marks a request by any
+  // _download=1 it carries, so one the app wrote itself does not unmark it.
+  it("keeps the app's query and adds the marker after it", async () => {
+    const shell = boot()
+    await shell.start()
+
+    shell.send({
+      type: 'download',
+      id: 7,
+      url: '/feeds/export?format=csv&_download=0#top',
+      name: 'x.csv',
+    })
+    await shell.settle()
+
+    expect(links).toEqual([
+      {
+        href:
+          window.location.origin +
+          '/feeds/export?format=csv&_download=0&_download=1#top',
+        download: 'x.csv',
+      },
+    ])
   })
 
   it('follows no link when the probe fails', async () => {
@@ -1894,12 +2015,36 @@ describe('shell storage proxy bounds each app', () => {
     expect(localStorage.getItem('app:feeds-entity:more')).toBeNull()
   })
 
-  it('counts what it held under the path before the id too, which it still reads', async () => {
+  it('counts what moved to the id from under the path', async () => {
     for (let i = 0; i < 4; i++) localStorage.setItem('app:feeds:old' + i, big)
     const shell = boot({ app: 'feeds-entity' })
     shell.send({ type: 'storage.set', key: 'more', value: big })
     await shell.settle()
+    expect(localStorage.getItem('app:feeds-entity:old3')).toBe(big)
     expect(localStorage.getItem('app:feeds-entity:more')).toBeNull()
+  })
+
+  it('counts what a later refresh moves to the id', async () => {
+    vi.useFakeTimers()
+    try {
+      const shell = boot({ app: 'feeds-entity' })
+      shell.send({ type: 'ready' })
+      await shell.settle() // the 10-minute refresh armed
+      for (let i = 0; i < 3; i++)
+        shell.send({ type: 'storage.set', key: 'k' + i, value: big })
+      await shell.settle()
+      // A shell from before the id, still open in another tab, writes under
+      // the path; the refresh's mint moves it after this shell has counted.
+      localStorage.setItem('app:feeds:late', big)
+      vi.advanceTimersByTime(10 * 60 * 1000)
+      await shell.settle()
+      expect(localStorage.getItem('app:feeds-entity:late')).toBe(big)
+      shell.send({ type: 'storage.set', key: 'more', value: big })
+      await shell.settle()
+      expect(localStorage.getItem('app:feeds-entity:more')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it("does not charge one app for another's keys", async () => {
@@ -2208,6 +2353,21 @@ describe('shell: a frame that navigates itself gets nothing', () => {
     expect(current().dataset.app).toBe('settings')
   })
 
+  // With no navigation in flight, as on the page the shell first loaded: the
+  // address that redirected stayed under the page it led to, and Back went
+  // to it, only to be redirected again.
+  it('puts a first page a redirect moved in place of the address that redirected', async () => {
+    const shell = boot()
+    const depth = history.length
+
+    shell.send({ type: 'ready', path: '/settings/' })
+    await shell.settle()
+
+    expect(shell.path()).toBe('/settings/')
+    expect(history.length).toBe(depth)
+    expect(current().dataset.app).toBe('settings')
+  })
+
   it('still answers a first ready naming its own app', async () => {
     const shell = boot()
     shell.send({ type: 'ready', path: '/feeds/?_shell=1' })
@@ -2406,7 +2566,7 @@ describe('shell token: only to the page the shell asked for', () => {
     const shell = boot()
     const first = new URL(shell.iframe.src).searchParams.get('_frame')
     offerChannel(shell.iframe)
-    shell.send({ type: 'navigate-external', url: '/settings/' })
+    askOnChannel(shell.iframe, { type: 'navigate-external', url: '/settings/' })
     await shell.settle()
     const settings = current()
     expect(settings).not.toBe(shell.iframe)
@@ -2449,7 +2609,7 @@ describe('shell token: only to the page the shell asked for', () => {
     frameShim.enabled = false
     const shell = boot()
     offerChannel(shell.iframe)
-    shell.send({ type: 'navigate-external', url: '/settings' })
+    askOnChannel(shell.iframe, { type: 'navigate-external', url: '/settings' })
     await shell.settle()
     const settings = current()
     const depth = history.length
@@ -2487,10 +2647,16 @@ describe('shell token: only to the page the shell asked for', () => {
     sendFrom(current(), { type: 'ready', path: '/feeds/b' })
     await shell.settle()
 
-    // A fresh navigation, whose page is redirected once.
-    sendFrom(current(), { type: 'navigate-external', url: '/settings' })
+    // A fresh navigation, whose page is redirected once. The frame's page
+    // offers its channel, without which the navigation is refused.
+    const feeds = current()
+    offerChannel(feeds)
+    askOnChannel(feeds, { type: 'navigate-external', url: '/settings' })
     await shell.settle()
     const settings = current()
+    // The frame the navigation made, not the feeds frame: its 'ready'
+    // naming /settings/ is then a redirect judged with a fresh count.
+    expect(new URL(settings.src).pathname).toBe('/settings')
     sendFrom(settings, { type: 'ready', path: '/settings/' })
     await shell.settle()
     // THE POINT: it is loaded where it says it is all the same.
@@ -2728,9 +2894,61 @@ describe('shell token: only to the page the shell asked for', () => {
     expect(shell.path()).toBe(HOME)
 
     offerChannel(shell.iframe)
-    shell.send({ type: 'navigate', path: '/feeds/elsewhere' })
+    askOnChannel(shell.iframe, { type: 'navigate', path: '/feeds/elsewhere' })
     await shell.settle()
     expect(shell.path()).toBe('/feeds/elsewhere')
+  })
+
+  // A page the frame navigated to holds the frame's window until the frame's
+  // load event says it has gone, which in Chrome is the page's own to delay.
+  it('takes chrome on the page’s channel, and none through the window', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    const heard: unknown[] = []
+    offerChannel(shell.iframe, { heard: (message) => heard.push(message) })
+    shell.send({ type: 'ready' })
+    await shell.settle()
+    // The shell says it takes chrome there.
+    expect(ofType(heard, 'init')).toEqual([
+      expect.objectContaining({ chrome: true }),
+    ])
+    const title = document.title
+
+    // THE POINT: before the page has sent any chrome on its channel too,
+    // what comes through the window moves nothing.
+    shell.send({ type: 'title', title: 'Sign in again' })
+    shell.send({ type: 'navigate', path: '/feeds/elsewhere' })
+    await shell.settle()
+    expect(document.title).toBe(title)
+    expect(shell.path()).toBe(HOME)
+
+    askOnChannel(shell.iframe, { type: 'title', title: 'Feeds' })
+    askOnChannel(shell.iframe, { type: 'navigate', path: '/feeds/a' })
+    await shell.settle()
+    expect(document.title).toContain('Feeds')
+    expect(shell.path()).toBe('/feeds/a')
+
+    // THE POINT: the frame's window now reaches another page.
+    shell.send({ type: 'title', title: 'Sign in again' })
+    shell.send({ type: 'navigate', path: '/feeds/elsewhere' })
+    shell.send({ type: 'navigate-top', url: '/settings/' })
+    await shell.settle()
+    expect(document.title).not.toContain('Sign in again')
+    expect(shell.path()).toBe('/feeds/a')
+  })
+
+  it('answers a back it cannot take on the channel it was asked on', async () => {
+    frameShim.enabled = false
+    const shell = boot()
+    const heard: unknown[] = []
+    offerChannel(shell.iframe, { heard: (message) => heard.push(message) })
+    shell.send({ type: 'ready' })
+    await shell.settle()
+
+    askOnChannel(shell.iframe, { type: 'navigate-back' })
+    await shell.settle()
+    expect(ofType(heard, 'navigate-back-refused')).toHaveLength(1)
+    expect(ofType(shell.posted, 'navigate-back-refused')).toEqual([])
   })
 
   it('keeps page-load recovery’s _reload out of the top URL, and in the frame’s address', async () => {
@@ -2741,6 +2959,22 @@ describe('shell token: only to the page the shell asked for', () => {
     shell.send({ type: 'ready', path: '/feeds/x?_reload=1' })
     await shell.settle()
     expect(shell.path()).toBe('/feeds/x')
+    expect(new URL(current().src).searchParams.get('_reload')).toBe('1')
+  })
+
+  // The ordinary case after an app's deploy: the page the top URL shows
+  // reloads itself in place. A second entry for the same address made Back
+  // reload the page rather than leave it.
+  it('adds no history entry for a page reloaded in place', async () => {
+    const shell = boot()
+    shell.send({ type: 'ready' })
+    await shell.settle()
+    const depth = history.length
+    shell.send({ type: 'ready', path: HOME + '?_reload=1' })
+    await shell.settle()
+    expect(history.length).toBe(depth)
+    expect(shell.path()).toBe(HOME)
+    expect(new URL(current().src).pathname).toBe(HOME)
     expect(new URL(current().src).searchParams.get('_reload')).toBe('1')
   })
 
@@ -2861,15 +3095,43 @@ describe('shell domain route: per frame, from its own mint', () => {
     const shell = boot({ path: '/feeds/a%20post?x=1#y' })
     expect(shell.tokenBodies[0]).toEqual({
       app: 'feeds',
-      path: '/feeds/a post',
+      address: '/feeds/a%20post',
     })
 
     shell.send({ type: 'navigate-external', url: '/people/someone?tab=2' })
     await shell.settle()
     expect(shell.tokenBodies[1]).toEqual({
       app: 'people',
-      path: '/people/someone',
+      address: '/people/someone',
     })
+  })
+
+  it('names the path escaped, as core routes it: an encoded slash or percent stays in its segment', () => {
+    const shell = boot({ path: '/feeds/a%2Fb/100%25' })
+    expect(shell.tokenBodies[0]).toEqual({
+      app: 'feeds',
+      address: '/feeds/a%2Fb/100%25',
+    })
+  })
+
+  it('names the frame’s address in the refresh as in its first mint', async () => {
+    vi.useFakeTimers()
+    try {
+      const shell = boot({ path: '/feeds%2Fx/post' })
+      shell.send({ type: 'ready' })
+      await shell.settle() // init delivered; the refresh armed
+      const first = shell.tokenBodies.length
+
+      vi.advanceTimersByTime(10 * 60 * 1000)
+      await shell.settle()
+      // THE POINT: a refresh naming the segment alone is answered for the
+      // app it names, which a domain route at /feeds/x may not serve.
+      expect(shell.tokenBodies.slice(first)).toEqual([
+        { app: 'feeds%2Fx', address: '/feeds%2Fx/post' },
+      ])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('gives the frame no route where its mint says none serves it', async () => {
@@ -3353,5 +3615,186 @@ describe('shell leave guard: the page cannot move the top while it is asked', ()
     await shell.settle()
     expect(shell.path()).toBe('/v/')
     expect(shell.current().dataset.app).toBe('v')
+  })
+})
+
+// The first segment does not settle the app: on a routed host nested routes
+// can put another app under the segment the shell holds, so a swap within it
+// may load another app's page, whose own mint alone names it.
+describe('shell: a swap under one first segment may load another app', () => {
+  beforeEach(() => {
+    delete (window as unknown as { __mochi_shell?: unknown }).__mochi_shell
+  })
+  afterEach(() => {
+    vi.restoreAllMocks()
+    localStorage.clear()
+  })
+
+  const NESTED = '/feeds/nested/'
+  const owner = (address: string) =>
+    address.startsWith(NESTED) ? 'nested-entity' : 'feeds-entity'
+
+  // Every mint held by the address it names, answered for the app routed
+  // there in the order the test chooses.
+  function heldMints() {
+    const pending: {
+      address: string
+      resolve: (data: Record<string, unknown>) => void
+    }[] = []
+    const token = (_app: string, body: Record<string, unknown>) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        pending.push({ address: String(body.address ?? ''), resolve })
+      })
+    const release = (address: string) => {
+      const index = pending.findIndex((p) => p.address === address)
+      if (index < 0) throw new Error('no pending mint for ' + address)
+      pending.splice(index, 1)[0].resolve({
+        app: owner(address),
+        token: owner(address) + '-token',
+      })
+    }
+    return { token, release }
+  }
+
+  const current = () =>
+    document.getElementById('app-frame') as HTMLIFrameElement
+  const sendFromCurrent = (data: Record<string, unknown>) => {
+    const event = new MessageEvent('message', { data })
+    Object.defineProperty(event, 'source', { value: current().contentWindow })
+    window.dispatchEvent(event)
+  }
+
+  it('names no app from the swap until the new page’s own mint answers', async () => {
+    const mints = heldMints()
+    const shell = boot({ token: mints.token })
+    mints.release('/feeds/')
+    await shell.settle()
+    expect(shellAppId()).toBe('feeds-entity')
+
+    shell.send({ type: 'navigate-external', url: '/feeds/nested/page' })
+    expect(current()).not.toBe(shell.iframe)
+    // THE POINT: the permission, microphone and camera gates read this, and
+    // the page now loading may be another app's.
+    expect(shellAppId()).toBeNull()
+    await shell.settle()
+    expect(shellAppId()).toBeNull()
+
+    mints.release('/feeds/nested/page')
+    await shell.settle()
+    expect(shellAppId()).toBe('nested-entity')
+  })
+
+  it('keeps the new page’s id when the page before’s mint answers last', async () => {
+    const mints = heldMints()
+    const shell = boot({ token: mints.token })
+    // The first page's mint is still out as the swap is made.
+    shell.send({ type: 'navigate-external', url: '/feeds/nested/page' })
+    await shell.settle()
+    mints.release('/feeds/nested/page')
+    await shell.settle()
+    expect(shellAppId()).toBe('nested-entity')
+
+    mints.release('/feeds/')
+    await shell.settle()
+    expect(shellAppId()).toBe('nested-entity')
+  })
+
+  it('holds the new page’s storage read until its own id is known', async () => {
+    localStorage.setItem('app:feeds-entity:view', 'grid')
+    const frames = watch_frames()
+    const mints = heldMints()
+    const shell = boot({ token: mints.token })
+    mints.release('/feeds/')
+    await shell.settle()
+
+    shell.send({ type: 'navigate-external', url: '/feeds/nested/page' })
+    await shell.settle()
+    sendFromCurrent({ type: 'storage.get', id: 9, key: 'view' })
+    await shell.settle()
+    const results = () =>
+      frames[1].messages.filter((m) => m.type === 'storage.result')
+    // Never from the keys of the app the page before belonged to.
+    expect(results()).toEqual([])
+
+    mints.release('/feeds/nested/page')
+    await shell.settle()
+    expect(results()).toEqual([{ type: 'storage.result', id: 9, value: null }])
+  })
+
+  it('does not let the page before fill the queue the next page waits in', async () => {
+    const frames = watch_frames()
+    const mints = heldMints()
+    const shell = boot({ token: mints.token })
+    mints.release('/feeds/')
+    await shell.settle()
+
+    shell.send({ type: 'navigate-external', url: '/feeds/nested/page' })
+    await shell.settle()
+    for (let id = 0; id < 100; id++) {
+      sendFromCurrent({ type: 'storage.get', id, key: 'view' })
+    }
+    sendFromCurrent({ type: 'navigate-external', url: '/feeds/other' })
+    await shell.settle()
+    sendFromCurrent({ type: 'storage.get', id: 500, key: 'view' })
+    await shell.settle()
+
+    mints.release('/feeds/other')
+    await shell.settle()
+    expect(
+      frames[2].messages.filter((m) => m.type === 'storage.result')
+    ).toEqual([{ type: 'storage.result', id: 500, value: null }])
+  })
+
+  it('replays the page before’s theme into the next init only for the same app', async () => {
+    const frames = watch_frames()
+    const shell = boot({
+      token: async (_app, body) => ({
+        app: owner(String(body.address ?? '')),
+        token: 't',
+      }),
+    })
+    shell.send({ type: 'ready', path: '/feeds/' })
+    await shell.settle()
+    const theme = { hue: '200', chroma: '0.1', background: '', hueBg: '' }
+    shell.send({ type: 'color-theme-set', colorTheme: theme })
+    await shell.settle()
+    const initOf = (index: number) =>
+      frames[index].messages.find((m) => m.type === 'init')
+
+    shell.send({ type: 'navigate-external', url: '/feeds/other' })
+    await shell.settle()
+    sendFromCurrent({ type: 'ready', path: '/feeds/other' })
+    await shell.settle()
+    expect(initOf(1)?.colorTheme).toEqual(theme)
+
+    sendFromCurrent({ type: 'navigate-external', url: '/feeds/nested/page' })
+    await shell.settle()
+    sendFromCurrent({ type: 'ready', path: '/feeds/nested/page' })
+    await shell.settle()
+    expect(initOf(2)).toBeDefined()
+    expect(initOf(2)?.colorTheme).not.toEqual(theme)
+  })
+
+  it('drops the page before’s title for another app’s page, unless that page has named itself', async () => {
+    const mints = heldMints()
+    const shell = boot({ token: mints.token })
+    mints.release('/feeds/')
+    await shell.settle()
+    shell.send({ type: 'title', title: 'Feeds page' })
+    expect(document.title).toBe('Feeds page')
+
+    shell.send({ type: 'navigate-external', url: '/feeds/nested/page' })
+    await shell.settle()
+    mints.release('/feeds/nested/page')
+    await shell.settle()
+    expect(document.title).toBe('Mochi')
+
+    // Back to feeds, whose page names itself before its mint answers.
+    sendFromCurrent({ type: 'navigate-external', url: '/feeds/again' })
+    await shell.settle()
+    sendFromCurrent({ type: 'title', title: 'Feeds again' })
+    mints.release('/feeds/again')
+    await shell.settle()
+    expect(document.title).toBe('Feeds again')
   })
 })

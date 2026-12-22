@@ -140,6 +140,16 @@ def action_push_accounts_remove(a):
     # account created since.
     if not id or len(id) > 64:
         return a.error.label(400, "errors.invalid_id")
+    # Only a browser's push registration, which the user menu retires as the
+    # browser signs out: every other account is removed in settings. Answered
+    # as not found, so this route does not say which other accounts exist.
+    held = False
+    for account in mochi.service.call("notifications", "accounts/list", "") or []:
+        if type(account) == "dict" and account.get("id") == id and account.get("type") == "browser":
+            held = True
+            break
+    if not held:
+        return a.error.label(404, "errors.not_found")
 
     result = mochi.service.call("notifications", "accounts/remove", id)
     return {"data": result or {}}
