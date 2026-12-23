@@ -336,9 +336,17 @@
     var sidebarPresent = null;
     var sidebarPresentTimer = null;
 
+    // The saved choice, handed to every app.
     function setSidebarState(open) {
         sidebarOpen = open;
         try { localStorage.setItem('sidebar_state', String(open)); } catch(e) {}
+        setSidebarShown(open);
+    }
+
+    // What is on screen, which the menu follows and nothing saves: a narrow
+    // window collapses the sidebar, and a phone opens it as a sheet, without
+    // the user having chosen either for a wide one.
+    function setSidebarShown(open) {
         if (menuEl) menuEl.setAttribute('data-sidebar', open ? 'expanded' : 'collapsed');
     }
 
@@ -1685,6 +1693,10 @@
                 setSidebarState(!!data.open);
                 break;
 
+            case 'sidebar-shown':
+                setSidebarShown(!!data.open);
+                break;
+
             case 'sidebar-present':
                 setSidebarPresent(!!data.present);
                 break;
@@ -1780,7 +1792,7 @@
     var CHROME_MESSAGES = {
         'navigate': true, 'navigate-external': true, 'navigate-top': true, 'navigate-back': true,
         'unsaved': true, 'leave-answer': true, 'title': true, 'sidebar-state': true,
-        'sidebar-width': true, 'sidebar-present': true, 'immersive': true, 'overlay': true, 'theme-set': true,
+        'sidebar-shown': true, 'sidebar-width': true, 'sidebar-present': true, 'immersive': true, 'overlay': true, 'theme-set': true,
         'color-theme-set': true, 'locale-set': true, 'language-set': true
     };
 
