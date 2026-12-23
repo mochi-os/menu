@@ -3393,6 +3393,24 @@ function bootAt(start: string) {
   return { current, send, settle, path, tokens, inits, shownApp, posted: watch }
 }
 
+// The menu app's bell follows the page on screen by this event: a pushState
+// fires no popstate, and the page's own word goes to the shell alone.
+describe('shell navigate: says that the top URL moved', () => {
+  it.each([
+    ['pushed', false],
+    ['replaced', true],
+  ])('once it has %s the new path', async (_name, replace) => {
+    const shell = boot()
+    const seen: string[] = []
+    const heard = () => seen.push(window.location.pathname)
+    window.addEventListener('mochi-shell-navigated', heard)
+    shell.send({ type: 'navigate', path: '/feeds/f1', replace })
+    await shell.settle()
+    window.removeEventListener('mochi-shell-navigated', heard)
+    expect(seen).toEqual(['/feeds/f1'])
+  })
+})
+
 describe('shell: a path with an empty first segment moves nothing', () => {
   afterEach(() => localStorage.clear())
 

@@ -36,9 +36,17 @@
         restoring = false;
         shellHistoryDepth++;
         history.pushState({ depth: shellHistoryDepth }, '', historyPath(path));
+        navigated();
     }
     function historyReplace(path) {
         history.replaceState({ depth: shellHistoryDepth }, '', historyPath(path));
+        navigated();
+    }
+    // Neither fires popstate, and the frame's own word that it moved comes on
+    // its page's channel, which the menu app does not hear: it is told here, for
+    // what it shows by the page on screen (use-menu-notifications.ts).
+    function navigated() {
+        window.dispatchEvent(new CustomEvent('mochi-shell-navigated'));
     }
     // An address as the address bar shows it: without page-load recovery's
     // _reload, which marks the one load it was made for (lib/web,

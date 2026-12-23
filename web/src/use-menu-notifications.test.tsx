@@ -129,6 +129,32 @@ describe('useMenuNotifications retires what is on screen', () => {
     )
   })
 
+  // It listened for a message the shell no longer lets through, so it went on
+  // reading for the page first opened: the chat on screen was left unread and
+  // the one already left was read, on every device.
+  it('follows the page the shell moves to, and leaves the one it left', async () => {
+    window.history.pushState({}, '', '/chat/c1')
+    listing([row('left', '/chat/c1'), row('open', '/chat/c2')])
+    window.history.pushState({}, '', '/chat/c0')
+    const { result } = renderHook(() => useMenuNotifications(), { wrapper })
+    await waitFor(() => expect(result.current.notifications).toHaveLength(2))
+
+    act(() => {
+      window.history.pushState({}, '', '/chat/c2')
+      window.dispatchEvent(new CustomEvent('mochi-shell-navigated'))
+    })
+    await waitFor(() =>
+      expect(vi.mocked(menuFetch)).toHaveBeenCalledWith(
+        '-/notifications/read',
+        expect.objectContaining({ body: 'id=open' })
+      )
+    )
+    expect(vi.mocked(menuFetch)).not.toHaveBeenCalledWith(
+      '-/notifications/read',
+      expect.objectContaining({ body: 'id=left' })
+    )
+  })
+
   it('leaves a notification about something under the open page alone', async () => {
     window.history.pushState({}, '', '/feeds/f1')
     listing([row('n2', '/feeds/f1/posts/p1')])

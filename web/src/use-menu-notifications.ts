@@ -355,21 +355,18 @@ export function useMenuNotifications() {
   // in the bell. The shell owns the read endpoint and holds the list, so this
   // needs nothing from the app in the frame below.
   //
-  // The iframe's own navigation only reaches the top window as a message, and
-  // a pushState fires no popstate, so both are watched along with the list
-  // itself: any of the three can be what makes a row match.
+  // The shell moves the top URL as the frame below navigates and says so with
+  // mochi-shell-navigated (shell.js), since a pushState fires no popstate. Both
+  // are watched along with the list itself: any of the three can be what makes
+  // a row match.
   const [shown, setShown] = useState<string[]>(shownPath)
   useEffect(() => {
     const follow = () => setShown(shownPath())
-    const onMessage = (event: MessageEvent) => {
-      const type = (event.data as { type?: string } | null)?.type
-      if (type === 'navigate' || type === 'navigate-top') follow()
-    }
     window.addEventListener('popstate', follow)
-    window.addEventListener('message', onMessage)
+    window.addEventListener('mochi-shell-navigated', follow)
     return () => {
       window.removeEventListener('popstate', follow)
-      window.removeEventListener('message', onMessage)
+      window.removeEventListener('mochi-shell-navigated', follow)
     }
   }, [])
 
