@@ -742,7 +742,11 @@
             credentials: 'same-origin'
         ,   body: JSON.stringify(body)
         }).then(function(r) {
-            if (!r.ok) throw new Error('Token fetch failed');
+            if (!r.ok) {
+                var failure = new Error('Token fetch failed');
+                failure.status = r.status;
+                throw failure;
+            }
             return r.json();
         }).then(function(data) {
             // Only a mint for the app the top URL names installs the id. The
@@ -778,12 +782,71 @@
         });
     }
 
-    function scheduleTokenRefresh(appName) {
+    // Whether the server answered a mint with a refusal - no session, no such
+    // app - which asking again does not change, rather than failing or not
+    // being reached, which it may.
+    function tokenRefused(error) {
+        var status = (error && error.status) || 0;
+        return status >= 400 && status < 500 && status !== 408 && status !== 429;
+    }
+
+    // The mint a page saying ready waits on, asked for again soon where it
+    // failed: the init without a token leaves the page signed out, so a blip
+    // is waited out first. Both waits together stay well inside the 5 seconds
+    // the page gives the shell to answer (lib/web, shell-bridge.ts).
+    var TOKEN_READY_WAITS = [500, 1500];
+
+    function readyToken(mint, appName, frame) {
+        var page = frameState(frame).page;
+        var tries = 0;
+        function failed(error) {
+            if (tokenRefused(error) || tries >= TOKEN_READY_WAITS.length) throw error;
+            return new Promise(function(resolve) {
+                setTimeout(resolve, TOKEN_READY_WAITS[tries++]);
+            }).then(function() {
+                // The page has gone, and its token with it.
+                if (frame !== iframe || frameState(frame).page !== page) throw error;
+                return fetchToken(appName, frameAddress(frame)).catch(failed);
+            });
+        }
+        return mint.catch(failed);
+    }
+
+    var TOKEN_REFRESH_MS = 10 * 60 * 1000;
+    // A refresh that failed is tried again after this long, twice as long
+    // each time after, up to the maximum.
+    var TOKEN_RETRY_MS = 5 * 1000;
+    var TOKEN_RETRY_MAXIMUM_MS = 60 * 1000;
+    // What the refresh timer runs, when it was due by the clock, and whether
+    // it waits out a failure.
+    var tokenRefresh = null;
+    var tokenRefreshDue = 0;
+    var tokenRefreshFailed = false;
+
+    // Timers stand still while the computer sleeps and are held back in a
+    // hidden tab, but the asset token expires by the clock. So the tab shown
+    // again or the network back runs a refresh that is overdue, or one that
+    // waits out a failure, at once.
+    function tokenRefreshWake() {
+        if (!tokenRefreshTimer || document.hidden) return;
+        if (!tokenRefreshFailed && Date.now() < tokenRefreshDue) return;
+        clearTimeout(tokenRefreshTimer);
+        tokenRefresh();
+    }
+    document.addEventListener('visibilitychange', tokenRefreshWake);
+    window.addEventListener('online', tokenRefreshWake);
+
+    // retry, where the last refresh failed, is how long to wait before the
+    // next in place of the usual interval.
+    function scheduleTokenRefresh(appName, retry) {
         if (tokenRefreshTimer) clearTimeout(tokenRefreshTimer);
         // Refresh 10 minutes before expiry. JWT tokens are long-lived (1 year),
         // but we refresh periodically to handle session invalidation gracefully.
         var epoch = navigationEpoch;
-        tokenRefreshTimer = setTimeout(function() {
+        var wait = retry || TOKEN_REFRESH_MS;
+        tokenRefreshDue = Date.now() + wait;
+        tokenRefreshFailed = !!retry;
+        tokenRefresh = function() {
             tokenRefreshTimer = null;
             if (epoch !== navigationEpoch) return;
             // The page the token goes to: one that leaves its frame while the
@@ -805,10 +868,18 @@
                 if (!channel) return;
                 channel.postMessage({ type: 'token-refresh', token: data.token || '', asset: data.asset || '' });
                 scheduleTokenRefresh(appName);
-            }).catch(function() {
-                // Token refresh failed — session may be expired
+            }).catch(function(error) {
+                // Refused, the session has ended: asking again gets the same.
+                if (tokenRefused(error)) return;
+                if (epoch !== navigationEpoch) return;
+                if (frameState(frame).page !== page) return;
+                // The asset token held expires in half an hour, and no image
+                // or attachment loads after that, so the refresh is tried
+                // until it lands.
+                scheduleTokenRefresh(appName, Math.min(retry ? retry * 2 : TOKEN_RETRY_MS, TOKEN_RETRY_MAXIMUM_MS));
             });
-        }, 10 * 60 * 1000);
+        };
+        tokenRefreshTimer = setTimeout(tokenRefresh, wait);
     }
 
     // --- postMessage helpers ---
@@ -3262,7 +3333,7 @@
                 // navigation, and fetchToken also sets currentAppEntity, which
                 // a granted permission is recorded against.
                 var requester = event.source;
-                Promise.all([state.token || fetchToken(appName, frameAddress(asker)), shellConfigReady]).then(function(results) {
+                Promise.all([readyToken(state.token || fetchToken(appName, frameAddress(asker)), appName, asker), shellConfigReady]).then(function(results) {
                     if (!iframe || iframe.contentWindow !== requester) return; // navigated away: this token is not theirs
                     if (frameState(asker).page !== page) return; // the page that asked has gone; the window now holds another
                     var tokenData = results[0];
@@ -3321,7 +3392,7 @@
                     postInit(initMsg, channel);
                     scheduleTokenRefresh(appName);
                     completeTransition();
-                }).catch(function() {
+                }).catch(function(error) {
                     if (!iframe || iframe.contentWindow !== requester) return; // same rule on the failure path
                     if (frameState(asker).page !== page) return;
                     var theme = document.documentElement.classList.contains('dark') ? 'dark' : 'light';
@@ -3349,6 +3420,9 @@
                     };
                     if (currentColorTheme) initMsg.colorTheme = currentColorTheme;
                     postInit(initMsg, channel);
+                    // Not signed out but not reached: the token follows as a
+                    // refresh once the server answers.
+                    if (!tokenRefused(error)) scheduleTokenRefresh(appName, TOKEN_RETRY_MS);
                     completeTransition();
                 });
                 break;

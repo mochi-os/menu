@@ -23,6 +23,25 @@ window.addEventListener = ((...args: Listening) => {
   addWindowListener(...args)
 }) as typeof window.addEventListener
 
+// The same for the document's visibilitychange, which each shell also hears.
+type Shown = Parameters<typeof document.addEventListener>
+const shownListeners: Shown[] = []
+const addDocumentListener = document.addEventListener.bind(document)
+document.addEventListener = ((...args: Shown) => {
+  if (args[0] === 'visibilitychange') shownListeners.push(args)
+  addDocumentListener(...args)
+}) as typeof document.addEventListener
+
+// Take the shells booted so far off the window and the document.
+function silenceShells() {
+  for (const [type, listener, options] of windowListeners.splice(0)) {
+    window.removeEventListener(type, listener, options)
+  }
+  for (const [type, listener, options] of shownListeners.splice(0)) {
+    document.removeEventListener(type, listener, options)
+  }
+}
+
 const HOME = '/feeds/'
 
 // boot mounts the shell on /feeds/ and returns handles for driving it plus the
@@ -1012,9 +1031,15 @@ describe('shell token: a response from before a navigation is dead on arrival', 
     await shell.settle()
     sendFromCurrent({ type: 'ready' })
     await shell.settle()
-    // ...whose own mint fails.
+    // ...whose own mint fails, and both the quick tries after it.
     tokens.take('feeds').reject(new Error('mint failed'))
     await shell.settle()
+    for (const wait of [500, 1500]) {
+      vi.advanceTimersByTime(wait)
+      await shell.settle()
+      tokens.take('feeds').reject(new Error('mint failed'))
+      await shell.settle()
+    }
 
     // The swap moved the navigation epoch, so the refresh in flight lands
     // for the frame it is no longer for and is dropped; the swap armed a
@@ -1034,6 +1059,167 @@ describe('shell token: a response from before a navigation is dead on arrival', 
     expect(refreshes(1)).toEqual([
       { type: 'token-refresh', token: 'later-token', asset: '' },
     ])
+  })
+
+  // One failed refresh used to be the last: the asset token ran out within
+  // half an hour and no image or attachment loaded after it.
+  describe('a mint that fails', () => {
+    // An earlier test's shell would run its own refresh as the tab is shown
+    // or the network returns.
+    beforeEach(silenceShells)
+
+    const minted = { app: 'feeds-entity', token: 'later', asset: 'later-asset' }
+    const refreshed = {
+      type: 'token-refresh',
+      token: 'later',
+      asset: 'later-asset',
+    }
+    const sentTo = (frames: ReturnType<typeof watch_frames>, type: string) =>
+      frames.flatMap((f) => f.messages.filter((m) => m.type === type))
+
+    // Boot with a token held and the ten-minute refresh in flight.
+    async function refreshing() {
+      vi.useFakeTimers()
+      const frames = watch_frames()
+      const tokens = deferredTokens()
+      const shell = boot({ token: tokens.token })
+      shell.send({ type: 'ready' })
+      await shell.settle()
+      tokens.take('feeds').resolve({ app: 'feeds-entity', token: 'first' })
+      await shell.settle()
+      vi.advanceTimersByTime(10 * 60 * 1000)
+      await shell.settle()
+      return { frames, tokens, shell }
+    }
+
+    it('is tried again until it lands, waiting longer each time up to a minute', async () => {
+      const { frames, tokens, shell } = await refreshing()
+      for (const wait of [5, 10, 20, 40, 60, 60]) {
+        tokens.take('feeds').reject(new TypeError('Failed to fetch'))
+        await shell.settle()
+        vi.advanceTimersByTime(wait * 1000 - 1)
+        await shell.settle()
+        expect(() => tokens.take('feeds')).toThrow()
+        vi.advanceTimersByTime(1)
+        await shell.settle()
+      }
+      tokens.take('feeds').resolve(minted)
+      await shell.settle()
+      expect(sentTo(frames, 'token-refresh')).toEqual([refreshed])
+      // Back to the usual ten minutes once it has landed.
+      vi.advanceTimersByTime(9 * 60 * 1000)
+      await shell.settle()
+      expect(() => tokens.take('feeds')).toThrow()
+    })
+
+    it('is tried at once when the network is back', async () => {
+      const { frames, tokens, shell } = await refreshing()
+      tokens.take('feeds').reject(new TypeError('Failed to fetch'))
+      await shell.settle()
+      window.dispatchEvent(new Event('online'))
+      await shell.settle()
+      tokens.take('feeds').resolve(minted)
+      await shell.settle()
+      expect(sentTo(frames, 'token-refresh')).toEqual([refreshed])
+    })
+
+    it('is not asked for again once the session is refused', async () => {
+      const { tokens, shell } = await refreshing()
+      tokens
+        .take('feeds')
+        .reject(Object.assign(new Error('refused'), { status: 401 }))
+      await shell.settle()
+      vi.advanceTimersByTime(60 * 60 * 1000)
+      await shell.settle()
+      expect(() => tokens.take('feeds')).toThrow()
+    })
+
+    it('belongs to the page before once the user has moved on', async () => {
+      const { tokens, shell } = await refreshing()
+      const stale = tokens.take('feeds')
+      shell.send({ type: 'navigate-external', url: '/settings/' })
+      await shell.settle()
+      stale.reject(new TypeError('Failed to fetch'))
+      await shell.settle()
+      vi.advanceTimersByTime(60 * 1000)
+      await shell.settle()
+      expect(() => tokens.take('feeds')).toThrow()
+    })
+
+    // A computer asleep stops its timers and not its tokens' clocks.
+    it('runs an overdue refresh as the tab is shown, and none before it is due', async () => {
+      vi.useFakeTimers()
+      const tokens = deferredTokens()
+      const shell = boot({ token: tokens.token })
+      shell.send({ type: 'ready' })
+      await shell.settle()
+      tokens.take('feeds').resolve({ app: 'feeds-entity', token: 'first' })
+      await shell.settle()
+
+      document.dispatchEvent(new Event('visibilitychange'))
+      await shell.settle()
+      expect(() => tokens.take('feeds')).toThrow()
+
+      vi.setSystemTime(Date.now() + 60 * 60 * 1000)
+      document.dispatchEvent(new Event('visibilitychange'))
+      await shell.settle()
+      expect(tokens.take('feeds').app).toBe('feeds')
+    })
+
+    it('is waited out before the first init, so the page opens signed in', async () => {
+      vi.useFakeTimers()
+      const frames = watch_frames()
+      const tokens = deferredTokens()
+      const shell = boot({ token: tokens.token })
+      shell.send({ type: 'ready' })
+      await shell.settle()
+      tokens.take('feeds').reject(new TypeError('Failed to fetch'))
+      await shell.settle()
+      expect(sentTo(frames, 'init')).toEqual([])
+      vi.advanceTimersByTime(500)
+      await shell.settle()
+      tokens.take('feeds').resolve(minted)
+      await shell.settle()
+      expect(sentTo(frames, 'init')).toMatchObject([
+        { token: 'later', asset: 'later-asset' },
+      ])
+    })
+
+    it('opens the page without a token when it goes on failing, and sends the token once it lands', async () => {
+      vi.useFakeTimers()
+      const frames = watch_frames()
+      const tokens = deferredTokens()
+      const shell = boot({ token: tokens.token })
+      shell.send({ type: 'ready' })
+      await shell.settle()
+      for (const wait of [500, 1500, 5000]) {
+        tokens.take('feeds').reject(new TypeError('Failed to fetch'))
+        await shell.settle()
+        vi.advanceTimersByTime(wait)
+        await shell.settle()
+      }
+      expect(sentTo(frames, 'init')).toMatchObject([{ token: '' }])
+      tokens.take('feeds').resolve(minted)
+      await shell.settle()
+      expect(sentTo(frames, 'token-refresh')).toEqual([refreshed])
+    })
+
+    it('opens the page at once for a visitor who is not signed in', async () => {
+      vi.useFakeTimers()
+      const frames = watch_frames()
+      const tokens = deferredTokens()
+      const shell = boot({ token: tokens.token })
+      shell.send({ type: 'ready' })
+      await shell.settle()
+      tokens
+        .take('feeds')
+        .reject(Object.assign(new Error('refused'), { status: 401 }))
+      await shell.settle()
+      expect(sentTo(frames, 'init')).toMatchObject([{ token: '' }])
+      vi.advanceTimersByTime(60 * 60 * 1000)
+      await shell.settle()
+      expect(() => tokens.take('feeds')).toThrow()
+    })
   })
 
   it('relays the asset token to the iframe on init and on every refresh', async () => {
@@ -3332,9 +3518,7 @@ describe('shell frames: never made for another server', () => {
 type Frame = HTMLIFrameElement
 
 function bootAt(start: string) {
-  for (const [type, listener, options] of windowListeners.splice(0)) {
-    window.removeEventListener(type, listener, options)
-  }
+  silenceShells()
   document.body.innerHTML =
     '<div id="app-container"></div><div id="menu"></div><div id="shell-progress"></div>'
   window.history.replaceState({}, '', start)
