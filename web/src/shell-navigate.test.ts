@@ -254,6 +254,35 @@ describe('shell navigate-external: crosses apps, but the target must name one', 
   })
 })
 
+describe('the app frame takes the keyboard when its page is up', () => {
+  it('on the first page, and again in the frame an app switch makes', async () => {
+    const shell = boot()
+    expect(document.activeElement).toBe(document.body)
+    await shell.start()
+    expect(document.activeElement).toBe(shell.iframe)
+    vi.useFakeTimers()
+    try {
+      shell.send({ type: 'navigate-external', url: '/settings/' })
+      await shell.settle()
+      vi.runOnlyPendingTimers() // the ready timeout shows a page that never answers
+    } finally {
+      vi.useRealTimers()
+    }
+    const next = document.getElementById('app-frame')
+    expect(next).not.toBe(shell.iframe)
+    expect(document.activeElement).toBe(next)
+  })
+
+  it('but not from something in the menu that has it', async () => {
+    const shell = boot()
+    const button = document.createElement('button')
+    document.getElementById('menu')!.appendChild(button)
+    button.focus()
+    await shell.start()
+    expect(document.activeElement).toBe(button)
+  })
+})
+
 describe('shell navigate-top: same-origin only', () => {
   it.each(OFF_ORIGIN)(
     'does not send the top window to an %s URL',
