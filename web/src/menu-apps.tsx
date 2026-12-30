@@ -98,7 +98,7 @@ function AppLink({
           </span>
         ) : (
           <span
-            className='bg-primary/70 group-hover:bg-primary size-6 transition-colors duration-150'
+            className='bg-primary/70 group-hover:bg-primary dark:bg-primary-light/70 dark:group-hover:bg-primary-light size-6 transition-colors duration-150'
             style={glyph}
             aria-hidden='true'
           />
@@ -158,7 +158,7 @@ export function MenuShortcuts({
         ) : (
           // A home app older than its icon is still reachable.
           <IconLink href='/' label={t`Home`} className='size-9 shrink-0'>
-            <House className='text-primary/70 group-hover:text-primary size-6 transition-colors duration-150' />
+            <House className='text-primary/70 group-hover:text-primary dark:text-primary-light/70 dark:group-hover:text-primary-light size-6 transition-colors duration-150' />
           </IconLink>
         ))}
       {latest.map(shortcut)}
