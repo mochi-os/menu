@@ -93,6 +93,25 @@
         updateTitle();
     });
 
+    // How many unread notifications each app has, from the menu app, for the
+    // home page's icons: { home, counts }, home being the home app's id.
+    // Which apps have written to the user is theirs alone, so only the home
+    // app is told, by the id the frame's own mint names: the root path would
+    // not do, as a domain may serve any app there.
+    var unreadApps = null;
+    function postUnread() {
+        if (!unreadApps || !unreadApps.home || !iframe) return;
+        if (currentAppEntity !== unreadApps.home) return;
+        // Before its init the page may have nothing listening; the init is
+        // followed by a call here.
+        if (!frameState(iframe).ready) return;
+        postToPage({ type: 'unread-counts', counts: unreadApps.counts });
+    }
+    window.addEventListener('mochi-unread-apps', function(e) {
+        unreadApps = e.detail;
+        postUnread();
+    });
+
     // The name of every app frame, which its page reads as window.name: this
     // shell carries the frame's requests for its own app (handleFetch), so
     // the page's loader fetches its code through here, from this window's
@@ -875,6 +894,9 @@
                 var channel = frameState(frame).channel;
                 if (!channel) return;
                 channel.postMessage({ type: 'token-refresh', token: data.token || '', asset: data.asset || '' });
+                // A page whose first mint failed has had no counts: this one
+                // says which app it is.
+                postUnread();
                 scheduleTokenRefresh(appName);
             }).catch(function(error) {
                 // Refused, the session has ended: asking again gets the same.
@@ -1464,7 +1486,7 @@
     function frameState(frame) {
         var state = frameStates.get(frame);
         if (!state) {
-            state = { answered: false, page: 0, loads: 0, ports: [], channel: null };
+            state = { answered: false, ready: false, page: 0, loads: 0, ports: [], channel: null };
             frameStates.set(frame, state);
         }
         return state;
@@ -1508,6 +1530,7 @@
     function frameLeft(frame, loaded) {
         var state = frameState(frame);
         state.page++;
+        state.ready = false;
         // Its microphone and camera end with it, told on its own channel
         // while that is open, rather than running for no page.
         if (frame === iframe) {
@@ -3402,6 +3425,8 @@
                     };
                     if (currentColorTheme) initMsg.colorTheme = currentColorTheme;
                     postInit(initMsg, channel);
+                    state.ready = true;
+                    postUnread();
                     scheduleTokenRefresh(appName);
                     completeTransition();
                 }).catch(function(error) {
@@ -3432,6 +3457,7 @@
                     };
                     if (currentColorTheme) initMsg.colorTheme = currentColorTheme;
                     postInit(initMsg, channel);
+                    state.ready = true;
                     // Not signed out but not reached: the token follows as a
                     // refresh once the server answers.
                     if (!tokenRefused(error)) scheduleTokenRefresh(appName, TOKEN_RETRY_MS);
