@@ -661,6 +661,16 @@
             staleIframe.parentNode.removeChild(staleIframe);
         }
         staleIframe = null;
+        focusFrame();
+    }
+
+    // Give the app's frame the keyboard once its page is up, unless something
+    // in the menu has it. Left to itself Firefox keeps it on this page, and an
+    // app opened from a link hears no key until it is clicked.
+    function focusFrame() {
+        var active = document.activeElement;
+        if (active && active !== document.body && active !== document.documentElement) return;
+        iframe.focus({ preventScroll: true });
     }
 
     // --- Favicon ---
