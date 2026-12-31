@@ -6,7 +6,18 @@ import { describe, expect, it } from 'vitest'
 import { countByApp } from './count-by-app'
 
 describe('countByApp', () => {
-  it('counts by path, and by id for an app that opens at none', () => {
+  it('counts rows for the same app together regardless of their paths', () => {
+    expect(
+      countByApp([
+        { app: 'w', path: 'wikis' },
+        { app: 'w' },
+        { app: 'w', path: 'wiki-old' },
+        { app: 'other', path: 'wikis' },
+      ])
+    ).toEqual({ w: 3, other: 1 })
+  })
+
+  it('includes apps without a path and excludes server notifications', () => {
     expect(
       countByApp([
         { app: 'w', path: 'wikis' },
@@ -14,7 +25,8 @@ describe('countByApp', () => {
         { app: 'w', path: 'wikis' },
         { app: 'x', path: '' },
         { app: 'x' },
+        { app: '' },
       ])
-    ).toEqual({ wikis: 2, chat: 1, x: 2 })
+    ).toEqual({ w: 2, c: 1, x: 2 })
   })
 })
