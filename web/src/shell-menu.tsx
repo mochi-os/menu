@@ -31,6 +31,7 @@ import {
   PanelLeftOpen,
 } from 'lucide-react'
 import { ChromeBoundary } from './chrome-boundary'
+import { countByApp } from './count-by-app'
 import { MenuShortcuts } from './menu-apps'
 import { clickInPlace, followInPlace } from './navigate'
 import { useMenuApps } from './use-menu-apps'
@@ -228,6 +229,18 @@ export function MochiShellMenu() {
       new CustomEvent('mochi-notification-count', { detail: unreadCount })
     )
   }, [unreadCount])
+
+  // And each app's share of it, which shell.js hands to the home page for its
+  // icons. As text, so an unchanged count is not sent again.
+  const homeId = apps.data?.icons?.find((app) => app.link === '')?.id
+  const unreadApps = JSON.stringify(countByApp(unreadNotifications))
+  useEffect(() => {
+    window.dispatchEvent(
+      new CustomEvent('mochi-unread-apps', {
+        detail: { home: homeId, counts: JSON.parse(unreadApps) as unknown },
+      })
+    )
+  }, [homeId, unreadApps])
 
   const handleNotificationClick = (notification: Notification) => {
     if (import.meta.env.DEV) {
