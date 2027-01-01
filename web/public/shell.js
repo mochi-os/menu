@@ -493,7 +493,7 @@
     // Turn the spinner by the clock, as the app's own does, so that one takes
     // over from the other without a jump.
     function startBootLoader() {
-        var icon = bootLoader && bootLoader.querySelector('svg');
+        var icon = bootLoader && bootLoader.querySelector('.animate-spin');
         if (!icon || !icon.getAnimations) return;
         icon.getAnimations().forEach(function(animation) {
             animation.startTime = -(performance.timeOrigin % 1000);
