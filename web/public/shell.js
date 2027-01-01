@@ -163,6 +163,9 @@
     var navigationEpoch = 0;
     var navigating = false; // true during cross-app navigation (completeTransition clears it)
     var progressBar = document.getElementById('shell-progress');
+    // The first load's spinner, in the page from its first paint; null once the
+    // first app is ready. Later navigations have the progress bar.
+    var bootLoader = document.getElementById('shell-loader');
 
     // --- Locale state ---
     var currentLocale = null;
@@ -458,6 +461,13 @@
         readyTimeout = setTimeout(function() {
             readyTimeout = null;
             if (epoch !== navigationEpoch) return;
+            // On a slow connection the first app's code alone can take longer
+            // than this. While it is still coming there is nothing to show in
+            // the spinner's place.
+            if (bootLoader && frameFetching(iframe)) {
+                armReadyTimeout();
+                return;
+            }
             // Force the new iframe visible and tear down the stale one;
             // the new iframe may keep loading in the background or it
             // may be broken — either way the user sees what's there now.
@@ -471,6 +481,29 @@
             clearTimeout(readyTimeout);
             readyTimeout = null;
         }
+    }
+
+    // Whether any request the shell carries for this frame is unanswered.
+    function frameFetching(frame) {
+        return frameState(frame).ports.concat(frame.contentWindow).some(function(requester) {
+            return fetchRequests.has(requester);
+        });
+    }
+
+    // Turn the spinner by the clock, as the app's own does, so that one takes
+    // over from the other without a jump.
+    function startBootLoader() {
+        var icon = bootLoader && bootLoader.querySelector('svg');
+        if (!icon || !icon.getAnimations) return;
+        icon.getAnimations().forEach(function(animation) {
+            animation.startTime = -(performance.timeOrigin % 1000);
+        });
+    }
+
+    function hideBootLoader() {
+        if (!bootLoader) return;
+        bootLoader.remove();
+        bootLoader = null;
     }
 
     function showProgress() {
@@ -493,7 +526,9 @@
     }
 
     function hideProgress() {
-        if (!progressBar) return;
+        // Not showing: the first load has the spinner instead, and finishing a
+        // bar that never ran would flash it across the page.
+        if (!progressBar || progressInterval === null) return;
         clearInterval(progressInterval);
         progressInterval = null;
         progressBar.style.transition = 'width 0.2s ease-out, opacity 0.3s ease 0.2s';
@@ -652,6 +687,7 @@
         // rather than the one it was armed for.
         navigating = false;
         clearReadyTimeout();
+        hideBootLoader();
         hideProgress();
         iframe.style.visibility = '';
         iframe.style.opacity = '';
@@ -1392,6 +1428,9 @@
         }).then(function() {
             if (requests.get(id) === controller) requests.delete(id);
             if (requests.size === 0 && fetchRequests.get(requester) === requests) fetchRequests.delete(requester);
+            // The first app has more of its code: it gets the full wait again
+            // to run it or ask for the rest.
+            if (bootLoader && frame === iframe) armReadyTimeout();
         });
     }
 
@@ -3510,7 +3549,8 @@
     // --- Initial load progress ---
     // The first frame was made before the token and frame state existed.
     frameMint(iframe);
-    showProgress();
+    if (bootLoader) startBootLoader();
+    else showProgress();
     armReadyTimeout();
 
     // --- Service worker registration ---

@@ -142,7 +142,10 @@ async function init() {
   createRoot(document.getElementById('menu')!).render(
     <StrictMode>
       <QueryClientProvider client={queryClient}>
-        <I18nProvider catalogs={catalogs}>
+        {/* Nothing while the catalog loads: the shell page already shows a
+            spinner, and a second one here sat in the header's place. An empty
+            fragment, since null would mean the default spinner. */}
+        <I18nProvider catalogs={catalogs} bootstrapFallback={<></>}>
           <ThemeProvider>
             <MochiShellMenu />
             <Toaster duration={5000} />
